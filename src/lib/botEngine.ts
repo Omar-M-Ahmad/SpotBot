@@ -1,0 +1,698 @@
+// ===== محرك الروبوت المباشر v2 (تداول ورقي على أسعار سوق حقيقية) =====
+// التحسينات الجوهرية (حسب المتطلبات الهندسية):
+// 1) الرسوم داخل الميزانية دائماً — لا رصيد سالب أبداً (نفس رياضيات الأوامر مع المحرك الرجعي).
+// 2) وضع تكيفي: خبراء مرجّحون بالنمط + ثقة OLR + بوابة ثقة + ذاكرة أخطاء — كل قرار موثق.
+// 3) محرك مخاطر بسلطة النقض: إيقاف طارئ، بيانات متقادمة، خسارة يومية، تراجع تراكمي، رصيد غير صالح.
+// 4) منع التزامن: قفل داخلي يمنع تنفيذ خطوتين متوازيتين (واجهة + مجدول خلفي).
+// 5) التعلم من الصفقات المغلقة يستمر عبر إعادة تشغيل الخادم (Prisma).
+// 6) سجل تدقيق لكل عملية حساسة.
+
+import { db } from "@/lib/db";
+import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./market";
+import { defaultParams, getStrategy } from "./strategies";
+import { planBuy, planSell, excursion, rMultiple } from "./trading/orderMath";
+import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
+import { createPrismaLearningStore } from "./trading/learning/store";
+import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
+import { logAudit } from "./security/guard";
+import type { BotState, BotTickResult, Interval, Signal } from "./types";
+
+const BOT_ID = "main";
+const SNAPSHOT_MIN_GAP_MS = 60_000;
+const SHADOW_OUTCOME_DELAY = 8;
+
+// قفل التزامن: خطوة واحدة في أي لحظة (يصمد أمام HMR عبر globalThis)
+const g = globalThis as unknown as { __spotbotTicking?: boolean; __spotbotLearningStore?: ReturnType<typeof createPrismaLearningStore> };
+const learningStore = g.__spotbotLearningStore ?? createPrismaLearningStore();
+g.__spotbotLearningStore = learningStore;
+
+async function ensureBot() {
+  const existing = await db.botConfig.findUnique({ where: { id: BOT_ID } });
+  if (existing) return existing;
+  return db.botConfig.create({
+    data: {
+      id: BOT_ID,
+      symbol: "BTCUSDT",
+      interval: "1h",
+      strategyId: "ema_cross",
+      paramsJson: "{}",
+      quoteOrderUsd: 2000,
+      initialCapital: 10000,
+      balanceQuote: 10000,
+      status: "STOPPED",
+    },
+  });
+}
+
+function safeParseParams(json: string): Record<string, number> {
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** نسبة نجاح آخر 20 صفقة مغلقة (0..1) */
+async function rollingWinRate(botId: string): Promise<number> {
+  const sells = await db.trade.findMany({
+    where: { botId, side: "SELL" },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    select: { pnl: true },
+  });
+  if (sells.length === 0) return 0.55;
+  const wins = sells.filter((s) => (s.pnl ?? 0) > 0).length;
+  return wins / sells.length;
+}
+
+/** خسارة اليوم المحققة (من بداية يوم UTC) */
+async function realizedPnlToday(botId: string): Promise<number> {
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const agg = await db.trade.aggregate({
+    where: { botId, side: "SELL", createdAt: { gte: startOfDay } },
+    _sum: { pnl: true },
+  });
+  return agg._sum.pnl ?? 0;
+}
+
+/** أقصى equity تاريخي من اللقطات */
+async function peakEquity(botId: string, fallback: number): Promise<number> {
+  const top = await db.equitySnapshot.findFirst({ where: { botId }, orderBy: { equity: "desc" } });
+  return Math.max(top?.equity ?? 0, fallback);
+}
+
+async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<BotTickResult> {
+  const cfg = await ensureBot();
+  void botId;
+  const interval: Interval = isInterval(cfg.interval) ? cfg.interval : "1h";
+  const strategy = getStrategy(cfg.strategyId);
+  const storedParams = safeParseParams(cfg.paramsJson);
+  const params = { ...defaultParams(strategy), ...storedParams };
+
+  let price = cfg.avgEntry > 0 ? cfg.avgEntry : 10_000;
+  let changePercent24h = 0;
+  let readout: BotState["readout"] = [];
+  let lastSignal: Signal | null = null;
+  try {
+    const [livePrice, tickers] = await Promise.all([getPrice(cfg.symbol), getTickers([cfg.symbol])]);
+    price = livePrice;
+    changePercent24h = tickers[0]?.changePercent ?? 0;
+    const klines = await getKlines(cfg.symbol, interval, 160);
+    const closed = klines.slice(0, -1);
+    if (closed.length >= 30) {
+      const res = strategy.compute(closed, params);
+      readout = res.readout;
+      lastSignal = res.lastSignal;
+    }
+  } catch {
+    // في حال تعذر جلب السعر اللحظي نستمر بآخر قيمة معروفة
+  }
+
+  const positionValue = cfg.positionQty * price;
+  const equity = cfg.balanceQuote + positionValue;
+  const unrealizedPnl = cfg.positionQty > 0 ? cfg.positionQty * (price - cfg.avgEntry) : 0;
+
+  const [trades, snapshots, killSwitch] = await Promise.all([
+    db.trade.findMany({ where: { botId: cfg.id }, orderBy: { createdAt: "desc" }, take: 60 }),
+    db.equitySnapshot.findMany({ where: { botId: cfg.id }, orderBy: { createdAt: "desc" }, take: 300 }),
+    isKillSwitchOn(),
+  ]);
+
+  const [decisionsCount, mistakesCount] = await Promise.all([
+    db.decisionLog.count({ where: { botId: cfg.id } }),
+    db.mistakeMemory.count({ where: { botId: cfg.id, active: true } }),
+  ]);
+
+  return {
+    status: cfg.status === "RUNNING" ? "RUNNING" : "STOPPED",
+    symbol: cfg.symbol,
+    interval,
+    strategyId: cfg.strategyId,
+    mode: cfg.mode === "adaptive" ? "adaptive" : "strategy",
+    gateBase: cfg.gateBase,
+    params,
+    quoteOrderUsd: cfg.quoteOrderUsd,
+    initialCapital: cfg.initialCapital,
+    feeRate: cfg.feeRate,
+    slippageRate: cfg.slippageRate,
+    balanceQuote: cfg.balanceQuote,
+    positionQty: cfg.positionQty,
+    avgEntry: cfg.avgEntry,
+    realizedPnl: cfg.realizedPnl,
+    totalFees: cfg.totalFees,
+    price,
+    changePercent24h,
+    equity,
+    positionValue,
+    unrealizedPnl,
+    startedAt: cfg.startedAt ? cfg.startedAt.getTime() : null,
+    lastCandleTime: cfg.lastCandleTime != null ? cfg.lastCandleTime * 1000 : null,
+    readout,
+    lastSignal,
+    trades: trades.map((t) => ({
+      id: t.id,
+      t: t.createdAt.getTime(),
+      side: t.side as "BUY" | "SELL",
+      price: t.price,
+      qty: t.qty,
+      quoteAmount: t.quoteAmount,
+      fee: t.fee,
+      pnl: t.pnl,
+      pnlPct: t.pnlPct,
+      reason: t.reason,
+      equityAfter: t.equityAfter,
+      regime: t.regime,
+      confidence: t.confidence,
+      mfePct: t.mfePct,
+      maePct: t.maePct,
+    })),
+    snapshots: snapshots
+      .map((s) => ({ t: s.createdAt.getTime(), equity: s.equity, price: s.price }))
+      .reverse(),
+    serverTime: Date.now(),
+    killSwitch,
+    intelligence: { decisionsCount, activeMistakes: mistakesCount },
+    actions,
+  };
+}
+
+/** تنفيذ أمر شراء ورقي — الرسوم داخل الميزانية (الإصلاح الحرج) */
+async function executeBuy(
+  cfgId: string,
+  symbol: string,
+  livePrice: number,
+  reason: string,
+  candleTime: number | null,
+  adaptive?: { regime: string; confidence: number; expertId: string | null; entryAtrPct: number; decisionId: string },
+) {
+  const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
+  if (!cfg || cfg.positionQty > 0) return null;
+  // الرياضيات المصححة: الرسوم تُدفع من داخل الميزانية — totalDebit ≤ cash مضمون رياضياً
+  const plan = planBuy({
+    cash: cfg.balanceQuote,
+    orderUsd: cfg.quoteOrderUsd,
+    price: livePrice,
+    feeRate: cfg.feeRate,
+    slippageRate: cfg.slippageRate,
+  });
+  if (!plan.ok) return null;
+
+  await db.trade.create({
+    data: {
+      botId: cfgId,
+      symbol,
+      side: "BUY",
+      price: plan.execPrice,
+      qty: plan.qty,
+      quoteAmount: plan.notional,
+      fee: plan.fee,
+      pnl: null,
+      pnlPct: null,
+      reason,
+      equityAfter: cfg.balanceQuote - plan.totalDebit + plan.qty * plan.execPrice,
+      candleTime,
+      regime: adaptive?.regime,
+      confidence: adaptive?.confidence,
+      expertId: adaptive?.expertId,
+      entryAtrPct: adaptive?.entryAtrPct,
+      entryDecisionId: adaptive?.decisionId,
+    },
+  });
+  await db.botConfig.update({
+    where: { id: cfgId },
+    data: {
+      balanceQuote: cfg.balanceQuote - plan.totalDebit,
+      positionQty: plan.qty,
+      avgEntry: plan.execPrice,
+      totalFees: cfg.totalFees + plan.fee,
+      lastSnapshotAt: Math.floor(Date.now() / 1000),
+    },
+  });
+  await logAudit("engine", "paper_buy", `${symbol} qty=${plan.qty.toFixed(6)} @${plan.execPrice.toFixed(2)} fee=${plan.fee.toFixed(2)}`);
+  return { qty: plan.qty, price: plan.execPrice, fee: plan.fee };
+}
+
+/** تنفيذ أمر بيع ورقي + التعلم من النتيجة (الوضع التكيفي) */
+async function executeSell(
+  cfgId: string,
+  symbol: string,
+  livePrice: number,
+  reason: string,
+  candleTime: number | null,
+  closedSinceEntry?: { t: number; h: number; l: number }[],
+) {
+  const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
+  if (!cfg || cfg.positionQty <= 0) return null;
+  const plan = planSell({
+    qty: cfg.positionQty,
+    price: livePrice,
+    feeRate: cfg.feeRate,
+    slippageRate: cfg.slippageRate,
+  });
+  const costBasis = cfg.positionQty * cfg.avgEntry;
+  const pnl = plan.netProceeds - costBasis;
+  const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+  const newBalance = cfg.balanceQuote + plan.netProceeds;
+
+  // اربط الإغلاق بسجل قرار الدخول الخاص بالمركز المفتوح، لا بآخر BUY في السجل.
+  const openBuyTrade = await db.trade.findFirst({
+    where: { botId: cfgId, side: "BUY" },
+    orderBy: { createdAt: "desc" },
+  });
+  const entryDecision = openBuyTrade?.entryDecisionId
+    ? await db.decisionLog.findUnique({ where: { id: openBuyTrade.entryDecisionId } })
+    : null;
+  const parseVector = (value: string | null | undefined): number[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(value ?? "null");
+      return Array.isArray(parsed) && parsed.length === 8 &&
+        parsed.every((item) => typeof item === "number" && Number.isFinite(item))
+        ? parsed as number[] : null;
+    } catch { return null; }
+  };
+  const parseNumericRecord = (value: string | null | undefined): Record<string, number> | null => {
+    try {
+      const parsed: unknown = JSON.parse(value ?? "null");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const entries = Object.entries(parsed);
+      return entries.every(([, item]) => typeof item === "number" && Number.isFinite(item))
+        ? parsed as Record<string, number> : null;
+    } catch { return null; }
+  };
+  const entryOlrFeatures = parseVector(entryDecision?.olrFeaturesJson);
+  const entryVotes = parseNumericRecord(entryDecision?.votesJson);
+  const entryWeights = parseNumericRecord(entryDecision?.weightsJson);
+  const entryRegime = openBuyTrade?.regime ?? entryDecision?.regime ?? null;
+  const entryExpert = openBuyTrade?.expertId ?? entryDecision?.dominantExpert ?? null;
+
+  // MFE/MAE من الشموع المغلقة منذ الدخول
+  let mfePct: number | null = null;
+  let maePct: number | null = null;
+  if (closedSinceEntry && closedSinceEntry.length > 0 && cfg.avgEntry > 0) {
+    const ex = excursion(closedSinceEntry, 0, closedSinceEntry.length, cfg.avgEntry, "LONG");
+    mfePct = Math.round(ex.mfePct * 100) / 100;
+    maePct = Math.round(ex.maePct * 100) / 100;
+  }
+
+  await db.trade.create({
+    data: {
+      botId: cfgId,
+      symbol,
+      side: "SELL",
+      price: plan.execPrice,
+      qty: cfg.positionQty,
+      quoteAmount: plan.notional,
+      fee: plan.fee,
+      pnl,
+      pnlPct,
+      reason,
+      equityAfter: newBalance,
+      candleTime,
+      regime: entryRegime,
+      confidence: openBuyTrade?.confidence ?? entryDecision?.confidence,
+      expertId: entryExpert,
+      entryDecisionId: openBuyTrade?.entryDecisionId,
+      mfePct,
+      maePct,
+    },
+  });
+  await db.botConfig.update({
+    where: { id: cfgId },
+    data: {
+      balanceQuote: newBalance,
+      positionQty: 0,
+      avgEntry: 0,
+      realizedPnl: cfg.realizedPnl + pnl,
+      totalFees: cfg.totalFees + plan.fee,
+      lastSnapshotAt: Math.floor(Date.now() / 1000),
+    },
+  });
+  await logAudit("engine", "paper_sell", `${symbol} pnl=${pnl.toFixed(2)} (${pnlPct.toFixed(2)}%)`);
+
+  // التعلم من متجه OLR الأصلي فقط. السجلات القديمة التي لا تحتويه لا تُدرّب بميزات مخمّنة.
+  if (cfg.mode === "adaptive" && entryDecision && entryDecision.executed &&
+      entryRegime && entryOlrFeatures && entryVotes && entryWeights) {
+    try {
+      const samplesInRegime = await db.trade.count({
+        where: { botId: cfgId, side: "SELL", regime: entryRegime },
+      });
+      await learnFromClosedTrade({
+        botId: cfgId,
+        store: learningStore,
+        entryDecision: {
+          regime: entryRegime,
+          features: entryOlrFeatures,
+          votes: entryVotes as never,
+          weights: entryWeights as never,
+          olrX: entryOlrFeatures,
+          dominantExpert: entryExpert as never,
+        },
+        direction: "LONG",
+        pnlPct,
+        entryAtrPct: openBuyTrade?.entryAtrPct ?? 0,
+        samplesInRegime,
+      });
+    } catch (err) {
+      await logAudit("learning", "closed_trade_update_failed", String(err).slice(0, 300));
+    }
+  }
+
+  return { pnl, pnlPct, price: plan.execPrice, fee: plan.fee };
+}
+
+async function maybeSnapshot(cfgId: string) {
+  const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
+  if (!cfg) return;
+  const now = Date.now();
+  const lastSnapMs = cfg.lastSnapshotAt != null ? cfg.lastSnapshotAt * 1000 : 0;
+  if (now - lastSnapMs < SNAPSHOT_MIN_GAP_MS) return;
+  let price = cfg.avgEntry;
+  try {
+    price = await getPrice(cfg.symbol);
+  } catch {
+    return;
+  }
+  const equity = cfg.balanceQuote + cfg.positionQty * price;
+  await db.equitySnapshot.create({ data: { botId: cfgId, equity, price } });
+  await db.botConfig.update({ where: { id: cfgId }, data: { lastSnapshotAt: Math.floor(now / 1000) } });
+}
+
+/** تقييم نتائج الرفض الافتراضية — هل كان منع الصفقة صائباً؟ (تتبع الإيجابيات الكاذبة) */
+async function evaluatePendingVetoes(symbol: string, interval: Interval, latestCandleTime: number) {
+  const ivMs = intervalInfo(interval).ms;
+  const cutoff = latestCandleTime - SHADOW_OUTCOME_DELAY * ivMs;
+  const pending = await db.decisionLog.findMany({
+    where: { botId: BOT_ID, action: "VETO", candleTime: { lt: Math.floor(cutoff / 1000) } },
+    orderBy: { createdAt: "asc" },
+    take: 10,
+  });
+  if (pending.length === 0) return;
+  const klines = await getKlines(symbol, interval, 120);
+  const closed = klines.slice(0, -1);
+  for (const v of pending) {
+    const flags = safeParseFlags(v.riskFlagsJson);
+    if (flags.resolved) continue;
+    const vetoT = v.candleTime * 1000;
+    const idx = closed.findIndex((c) => c.t >= vetoT + SHADOW_OUTCOME_DELAY * ivMs - ivMs / 2);
+    const evalCandle = idx >= 0 ? closed[idx] : closed[closed.length - 1];
+    // نحتاج سعر الرفض: مخزن في riskFlagsJson.vetoPrice
+    const vetoPrice = typeof flags.vetoPrice === "number" ? flags.vetoPrice : null;
+    if (evalCandle && vetoPrice && vetoPrice > 0) {
+      const outcome = ((evalCandle.c - vetoPrice) / vetoPrice) * 100;
+      const wasWinner = outcome >= 1.5; // كان الرفض سيعيق ربحاً واضحاً؟
+      const matchedIds = Array.isArray(flags.matchedIds) ? (flags.matchedIds as string[]) : [];
+      for (const id of matchedIds) {
+        const rec = await db.mistakeMemory.findUnique({ where: { id } });
+        if (!rec) continue;
+        await db.mistakeMemory.update({
+          where: { id },
+          data: {
+            checks: rec.checks + 1,
+            falsePositives: wasWinner ? rec.falsePositives + 1 : rec.falsePositives,
+            // إذا أثبتت الأنماط أنها إيجابيات كاذبة غالباً → تُعطّل (تعلّم أن الرفض كان خاطئاً)
+            active: rec.checks + 1 >= 10 && (rec.falsePositives + (wasWinner ? 1 : 0)) / (rec.checks + 1) > 0.4 ? false : rec.active,
+          },
+        });
+      }
+    }
+    flags.resolved = true;
+    await db.decisionLog.update({
+      where: { id: v.id },
+      data: { riskFlagsJson: JSON.stringify(flags) },
+    });
+  }
+}
+
+function safeParseFlags(json: string | null): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    return JSON.parse(json) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+/** خطوة المحاكاة: تقييم آخر شمعة مغلقة والتنفيذ بسعر السوق اللحظي */
+export async function botTick(): Promise<BotTickResult> {
+  // قفل التزامن: لا خطوتان متوازيتان أبداً (واجهة + مجدول خلفي)
+  if (g.__spotbotTicking) {
+    return toState(BOT_ID, []);
+  }
+  g.__spotbotTicking = true;
+  try {
+    const cfg = await ensureBot();
+    const interval: Interval = isInterval(cfg.interval) ? cfg.interval : "1h";
+    const actions: string[] = [];
+
+    // 0) مفتاح الإيقاف الطارئ — أعلى سلطة
+    if (await isKillSwitchOn()) {
+      if (cfg.status === "RUNNING") {
+        await db.botConfig.update({ where: { id: cfg.id }, data: { status: "STOPPED", startedAt: null } });
+        await logAudit("system", "kill_switch_stop", "تم إيقاف الروبوت قسراً بواسطة مفتاح الإيقاف الطارئ");
+        actions.push("مفتاح الإيقاف الطارئ مفعل — تم إيقاف الروبوت");
+      }
+      return toState(BOT_ID, actions);
+    }
+
+    if (cfg.status === "RUNNING") {
+      const klines = await getKlines(cfg.symbol, interval, 160);
+      const closed = klines.slice(0, -1);
+      const lastClosed = closed[closed.length - 1];
+
+      if (lastClosed) {
+        // 1) فحص محرك المخاطر — سلطة النقض المطلقة قبل أي قرار
+        const priceNow = await getPrice(cfg.symbol).catch(() => cfg.avgEntry || cfg.balanceQuote);
+        const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
+        const risk = await assessRisk({
+          botId: cfg.id,
+          interval,
+          lastClosedCandleTime: lastClosed.t,
+          initialCapital: cfg.initialCapital,
+          balanceQuote: cfg.balanceQuote,
+          positionQty: cfg.positionQty,
+          equity: equityNow,
+          realizedPnlToday: await realizedPnlToday(cfg.id),
+          peakEquity: await peakEquity(cfg.id, equityNow),
+        });
+        if (anyCriticalFlag(risk)) {
+          await db.botConfig.update({ where: { id: cfg.id }, data: { status: "STOPPED", startedAt: null } });
+          await logAudit("risk", "auto_suspend", risk.detailsAr.join(" | "));
+          actions.push(`تعليق وقائي من محرك المخاطر: ${risk.detailsAr[0] ?? "تجاوز حدود المخاطر"}`);
+          return toState(BOT_ID, actions);
+        }
+
+        if (cfg.lastCandleTime !== Math.floor(lastClosed.t / 1000)) {
+          const params = {
+            ...defaultParams(getStrategy(cfg.strategyId)),
+            ...safeParseParams(cfg.paramsJson),
+          };
+
+          if (cfg.mode === "adaptive") {
+            // ---------- الوضع التكيفي: خبراء + ثقة + ذاكرة أخطاء ----------
+            const decision = await decideAdaptive({
+              botId: cfg.id,
+              closed,
+              gateBase: cfg.gateBase,
+              inPosition: cfg.positionQty > 0,
+              rollingWinRate: await rollingWinRate(cfg.id),
+              store: learningStore,
+            });
+
+            // أنشئ سجل القرار أولاً حتى يرتبط به أمر الدخول بشكل صريح وقابل للتدقيق.
+            const decisionLog = await db.decisionLog.create({
+              data: {
+                botId: cfg.id,
+                symbol: cfg.symbol,
+                candleTime: Math.floor(lastClosed.t / 1000),
+                mode: "adaptive",
+                regime: decision.regime,
+                featuresJson: JSON.stringify(decision.features),
+                olrFeaturesJson: JSON.stringify(decision.olrFeatures),
+                votesJson: JSON.stringify(decision.votes),
+                weightsJson: JSON.stringify(decision.weights),
+                dominantExpert: decision.dominantExpert,
+                ensembleScore: decision.ensembleScore,
+                confidence: decision.confidence,
+                olrP: decision.olrP,
+                action: decision.action,
+                vetoReason: decision.vetoReason,
+                riskFlagsJson: JSON.stringify({
+                  vetoPrice: decision.action === "VETO" ? closed[closed.length - 1].c : null,
+                  matchedIds: decision.matchedMistakeIds,
+                  resolved: false,
+                }),
+                executed: false,
+              },
+            });
+
+            let executed = false;
+            if (decision.action === "BUY" && cfg.positionQty === 0) {
+              const livePrice = await getPrice(cfg.symbol);
+              const atrPct = decision.features.atrPct ?? 0;
+              const done = await executeBuy(cfg.id, cfg.symbol, livePrice, `دخول تكيفي: ${decision.regimeLabelAr}`, lastClosed.t, {
+                regime: decision.regime,
+                confidence: decision.confidence,
+                expertId: decision.dominantExpert,
+                entryAtrPct: atrPct,
+                decisionId: decisionLog.id,
+              });
+              executed = done != null;
+              actions.push(done ? `دخول تكيفي بسعر ${livePrice.toFixed(2)}$ (ثقة ${(decision.confidence * 100).toFixed(0)}%)` : "إشارة شراء تكيفية (رصيد غير كافٍ)");
+            } else if (decision.action === "SELL" && cfg.positionQty > 0) {
+              const livePrice = await getPrice(cfg.symbol);
+              const sinceEntry = closed.filter((c) => c.t > (cfg.lastCandleTime ?? 0) * 1000);
+              const done = await executeSell(cfg.id, cfg.symbol, livePrice, "إشارة خروج: انقلاب إجماع الخبراء", lastClosed.t, sinceEntry);
+              executed = done != null;
+              actions.push(done ? `خروج تكيفي بسعر ${livePrice.toFixed(2)}$ (نتيجة ${done?.pnlPct.toFixed(2)}%)` : "إشارة بيع (لا مركز)");
+            } else if (decision.action === "VETO") {
+              actions.push(`رفض وقائي من ذاكرة الأخطاء: ${decision.vetoReason ?? ""}`);
+            }
+            await db.decisionLog.update({ where: { id: decisionLog.id }, data: { executed } });
+          } else {
+            // ---------- الوضع الكلاسيكي: الاستراتيجية المنفردة ----------
+            const strategy = getStrategy(cfg.strategyId);
+            const res = strategy.compute(closed, params);
+            const sig = res.signals[res.signals.length - 1] ?? null;
+
+            if (sig === "BUY" && cfg.positionQty === 0) {
+              const livePrice = await getPrice(cfg.symbol);
+              const done = await executeBuy(cfg.id, cfg.symbol, livePrice, strategy.buyReasonAr, lastClosed.t);
+              actions.push(done ? `تنفيذ شراء بسعر السوق ${livePrice.toFixed(2)}$` : "إشارة شراء (رصيد غير كافٍ)");
+            } else if (sig === "SELL" && cfg.positionQty > 0) {
+              const livePrice = await getPrice(cfg.symbol);
+              const sinceEntry = closed.filter((c) => c.t > (cfg.lastCandleTime ?? 0) * 1000);
+              const done = await executeSell(cfg.id, cfg.symbol, livePrice, strategy.sellReasonAr, lastClosed.t, sinceEntry);
+              actions.push(done ? `تنفيذ بيع بسعر السوق ${livePrice.toFixed(2)}$ (نتيجة ${done?.pnlPct.toFixed(2)}%)` : "إشارة بيع (لا يوجد مركز)");
+            }
+          }
+
+          await db.botConfig.update({ where: { id: cfg.id }, data: { lastCandleTime: Math.floor(lastClosed.t / 1000) } });
+
+          // تقييم نتائج الرفض الافتراضية القديمة (تتبع الإيجابيات الكاذبة)
+          await evaluatePendingVetoes(cfg.symbol, interval, lastClosed.t).catch(() => undefined);
+        }
+      }
+      await maybeSnapshot(cfg.id);
+    }
+
+    return toState(BOT_ID, actions);
+  } finally {
+    g.__spotbotTicking = false;
+  }
+}
+
+export async function getBotState(): Promise<BotTickResult> {
+  return toState(BOT_ID, []);
+}
+
+export async function startBot(): Promise<BotTickResult> {
+  const cfg = await ensureBot();
+  const interval: Interval = isInterval(cfg.interval) ? cfg.interval : "1h";
+  if (await isKillSwitchOn()) {
+    return toState(BOT_ID, ["مرفوض: مفتاح الإيقاف الطارئ مفعل — ألغِ التفعيل أولاً"]);
+  }
+  if (cfg.status !== "RUNNING") {
+    let lastCandleTime: number | null = null;
+    try {
+      const klines = await getKlines(cfg.symbol, interval, 10);
+      const closed = klines.slice(0, -1);
+      const lastT = closed[closed.length - 1]?.t;
+      lastCandleTime = lastT != null ? Math.floor(lastT / 1000) : null;
+    } catch {
+      // نتجاهل ونعتمد القيمة المخزنة
+    }
+    await db.botConfig.update({
+      where: { id: cfg.id },
+      data: { status: "RUNNING", startedAt: new Date(), lastCandleTime },
+    });
+    await logAudit("api", "bot_start", `${cfg.symbol} mode=${cfg.mode}`);
+    await maybeSnapshot(cfg.id);
+  }
+  return toState(BOT_ID, ["تم تشغيل الروبوت"]);
+}
+
+export async function stopBot(): Promise<BotTickResult> {
+  const cfg = await ensureBot();
+  if (cfg.status !== "STOPPED") {
+    await db.botConfig.update({
+      where: { id: cfg.id },
+      data: { status: "STOPPED", startedAt: null },
+    });
+    await logAudit("api", "bot_stop", cfg.symbol);
+  }
+  return toState(BOT_ID, ["تم إيقاف الروبوت"]);
+}
+
+export interface BotConfigUpdate {
+  symbol?: string;
+  interval?: string;
+  strategyId?: string;
+  mode?: "strategy" | "adaptive";
+  gateBase?: number;
+  params?: Record<string, number>;
+  quoteOrderUsd?: number;
+  initialCapital?: number;
+}
+
+export async function updateBotConfig(update: BotConfigUpdate): Promise<BotTickResult> {
+  const cfg = await ensureBot();
+  if (cfg.status === "RUNNING") {
+    throw new Error("أوقف الروبوت أولاً قبل تعديل الإعدادات");
+  }
+  const data: Record<string, unknown> = {};
+  if (update.symbol) data.symbol = update.symbol.toUpperCase();
+  if (update.interval && isInterval(update.interval)) data.interval = update.interval;
+  if (update.strategyId) data.strategyId = update.strategyId;
+  if (update.mode) data.mode = update.mode;
+  if (update.gateBase != null) data.gateBase = update.gateBase;
+  if (update.params) data.paramsJson = JSON.stringify(update.params);
+  if (update.quoteOrderUsd != null) data.quoteOrderUsd = update.quoteOrderUsd;
+  if (update.initialCapital != null) {
+    data.initialCapital = update.initialCapital;
+    data.balanceQuote = update.initialCapital;
+    data.positionQty = 0;
+    data.avgEntry = 0;
+    data.realizedPnl = 0;
+    data.totalFees = 0;
+  }
+  if (Object.keys(data).length > 0) {
+    await db.botConfig.update({ where: { id: cfg.id }, data });
+    await logAudit("api", "bot_config", JSON.stringify(Object.keys(data)));
+  }
+  return toState(BOT_ID, ["تم حفظ الإعدادات"]);
+}
+
+export async function resetBot(initialCapital?: number): Promise<BotTickResult> {
+  const cfg = await ensureBot();
+  const capital = initialCapital && initialCapital >= 100 ? initialCapital : cfg.initialCapital;
+  await db.botConfig.update({
+    where: { id: cfg.id },
+    data: {
+      status: "STOPPED",
+      balanceQuote: capital,
+      positionQty: 0,
+      avgEntry: 0,
+      realizedPnl: 0,
+      totalFees: 0,
+      initialCapital: capital,
+      lastCandleTime: null,
+      lastSnapshotAt: null,
+      startedAt: null,
+    },
+  });
+  await db.trade.deleteMany({ where: { botId: cfg.id } });
+  await db.equitySnapshot.deleteMany({ where: { botId: cfg.id } });
+  // ملاحظة: حالة التعلم (الأوزان، النموذج، ذاكرة الأخطاء) تبقى محفوظة عمداً —
+  // إنها معرفة تراكمية لا تنتمي لدورة تداول واحدة (متطلب الاستمرارية).
+  await logAudit("api", "bot_reset", `capital=${capital}`);
+  return toState(BOT_ID, ["تمت إعادة التعيين (حالة التعلم محفوظة عمداً)"]);
+}
+
+/** تصدير داخلي للاستخدام في حساب R-multiple عند التعلم (قيمة ATR للدخول تُقرأ من صفقة الشراء) */
+export { rMultiple };

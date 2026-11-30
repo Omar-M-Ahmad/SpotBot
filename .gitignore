@@ -1,0 +1,45 @@
+# ===== SpotBot — ملف تجاهل Git (نظافة المستودع والأسرار) =====
+
+# التبعيات
+node_modules/
+.pnp
+.pnp.js
+
+# بناء Next.js
+.next/
+out/
+build/
+dist/
+
+# البيئة والأسرار — لا تُرفع أبداً
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*.pem
+*.key
+
+# قواعد البيانات المحلية (بيانات تشغيلية)
+db/*.db
+db/*.db-journal
+*.sqlite
+*.sqlite3
+
+# السجلات
+dev.log
+server.log
+*.log
+
+# ملفات النظام
+.DS_Store
+Thumbs.db
+
+# المجلدات المرجعية والتحميلات (ليست جزءاً من التطبيق)
+aegis-reference/
+upload/
+download/
+
+# التغطية والاختبارات المؤقتة
+coverage/
+.nyc_output/

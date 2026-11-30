@@ -1,0 +1,220 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// إعدادات الروبوت (سجل مفرد بمعرف "main")
+model BotConfig {
+  id             String    @id // "main"
+  symbol         String    @default("BTCUSDT")
+  mode           String    @default("strategy") // strategy | adaptive (محرك الخبراء التكيفي)
+  gateBase       Float     @default(0.55) // عتبة الثقة الأساسية للوضع التكيفي
+  interval       String    @default("1h")
+  strategyId     String    @default("ema_cross")
+  paramsJson     String    @default("{}")
+  quoteOrderUsd  Float     @default(2000) // حجم أمر الشراء بالدولار
+  initialCapital Float     @default(10000)
+  feeRate        Float     @default(0.001) // 0.1% رسوم سبوت
+  slippageRate   Float     @default(0.0005) // 0.05% انزلاق سعري
+  status         String    @default("STOPPED") // RUNNING | STOPPED
+  lastCandleTime Int? // آخر شمعة مغلقة تمت معالجتها (ms)
+  lastSnapshotAt Int?
+  balanceQuote   Float     @default(10000) // رصيد USDT
+  positionQty    Float     @default(0) // كمية العملة المشتراة
+  avgEntry       Float     @default(0) // متوسط سعر الدخول
+  realizedPnl    Float     @default(0)
+  totalFees      Float     @default(0)
+  startedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  trades         Trade[]
+  snapshots      EquitySnapshot[]
+}
+
+// صفقة البوت (محاكاة ورقية على أسعار حقيقية)
+model Trade {
+  id          String    @id @default(cuid())
+  botId       String
+  bot         BotConfig @relation(fields: [botId], references: [id], onDelete: Cascade)
+  symbol      String
+  side        String // BUY | SELL
+  price       Float
+  qty         Float
+  quoteAmount Float
+  fee         Float
+  pnl         Float?
+  pnlPct      Float?
+  reason      String
+  equityAfter Float
+  candleTime  Int?
+  // سياق القرار التكيفي (اختياري — يُملأ في الوضع التكيفي)
+  regime      String? // نمط السوق عند الدخول
+  entryAtrPct Float? // نسبة ATR عند الدخول (لحساب R-multiple لاحقاً)
+  mfePct      Float? // أقصى تحرك مواتٍ خلال الصفقة
+  maePct      Float? // أقصى تحرك معاكس خلال الصفقة
+  confidence  Float? // ثقة القرار [0..1]
+  expertId    String? // الخبير المهيمن عند الدخول
+  entryDecisionId String? // ربط الصفقة بقرار الدخول الأصلي
+  createdAt   DateTime  @default(now())
+
+  @@index([botId, createdAt])
+  @@index([botId, entryDecisionId])
+}
+
+// لقطات رصيد البوت الزمنية
+model EquitySnapshot {
+  id        String    @id @default(cuid())
+  botId     String
+  bot       BotConfig @relation(fields: [botId], references: [id], onDelete: Cascade)
+  equity    Float
+  price     Float
+  createdAt DateTime  @default(now())
+
+  @@index([botId, createdAt])
+}
+
+// ===== محرك التعلم التكيفي والذكاء (المرحلة 4) =====
+
+// حالة النظام العامة (مفتاح الإيقاف الطارئ وغيره)
+model SystemState {
+  id        String   @id // "kill_switch" وغيره
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// سجل قرارات قابلة للتدقيق (شرح كامل لكل قرار)
+model DecisionLog {
+  id            String   @id @default(cuid())
+  botId         String
+  symbol        String
+  candleTime    Int
+  mode          String // strategy | adaptive
+  regime        String
+  featuresJson  String
+  olrFeaturesJson String? // متجه OLR الدقيق المستخدم وقت القرار
+  votesJson     String
+  weightsJson   String
+  dominantExpert String?
+  ensembleScore Float
+  confidence    Float
+  olrP          Float?
+  action        String // BUY | SELL | HOLD | VETO
+  vetoReason    String?
+  riskFlagsJson String?
+  executed      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  @@index([botId, createdAt])
+}
+
+// أوزان الخبراء لكل نمط سوق (تتعلم من الصفقات المغلقة)
+model ExpertWeight {
+  id        String   @id @default(cuid())
+  botId     String
+  expertId  String
+  regime    String
+  weight    Float
+  samples   Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@unique([botId, expertId, regime])
+}
+
+// ذاكرة الأخطاء (أنماط الخسارة المتكررة) مع تتبع الإيجابيات الكاذبة
+model MistakeMemory {
+  id             String   @id @default(cuid())
+  botId          String
+  regime         String
+  direction      String // LONG | SHORT
+  featuresJson   String
+  rMultiple      Float
+  pnlPct         Float
+  expertId       String?
+  lesson         String
+  falsePositives Int      @default(0) // مرات كان فيها الرفض سيعيق صفقة رابحة
+  checks         Int      @default(0) // مرات التحقق من النتيجة الافتراضية
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  @@index([botId, regime])
+}
+
+// نموذج التعلم المستمر (انحدار لوجستي أونلاين) — ينجو من إعادة التشغيل
+model LearningModel {
+  id          String   @id @default(cuid())
+  botId       String   @unique
+  kind        String   @default("olr")
+  version     Int      @default(1)
+  weightsJson String
+  gradSqJson  String
+  updates     Int      @default(0)
+  updatedAt   DateTime @updatedAt
+}
+
+// سجل تدقيق أمني/تشغيلي
+model AuditLog {
+  id        String   @id @default(cuid())
+  actor     String // api | scheduler | system
+  action    String
+  detail    String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// تجارب الأبحاث (Walk-Forward وغيرها) — منفصلة تماماً عن التداول الحي
+model ExperimentRun {
+  id             String   @id @default(cuid())
+  symbol         String
+  interval       String
+  strategyId     String
+  kind           String   @default("walk_forward")
+  foldsJson      String // نتائج كل انقسام زمني خارج العينة
+  aggregateJson  String // التجميع النهائي
+  bestParamsJson String?
+  status         String   @default("DONE")
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// تخزين شموع تاريخية للبحوث (سنوات متعددة) مع جودة بيانات
+model CandleChunk {
+  id        String   @id @default(cuid())
+  symbol    String
+  interval  String
+  openTime  Int
+  o         Float
+  h         Float
+  l         Float
+  c         Float
+  v         Float
+  source    String   @default("binance")
+  fetchedAt DateTime @default(now())
+
+  @@unique([symbol, interval, openTime])
+  @@index([symbol, interval, openTime])
+}
+
+// سجل عمليات الاختبار الرجعي (شفافية)
+model BacktestRun {
+  id             String   @id @default(cuid())
+  symbol         String
+  interval       String
+  strategyId     String
+  paramsJson     String
+  initialCapital Float
+  feeRate        Float
+  slippageRate   Float
+  candlesUsed    Int
+  fromTime       Int
+  toTime         Int
+  returnPct      Float
+  metricsJson    String
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+}
