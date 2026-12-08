@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { runBacktest } from "@/lib/backtest";
 import { STRATEGY_CATALOG } from "@/lib/strategies";
-import { backtestSchema, guardMutation, safeJson } from "@/lib/security/guard";
+import { backtestSchema, guardMutation, guardRead, safeJson } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -47,7 +47,9 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const denied = await guardRead(req, "backtest_history");
+  if (denied) return denied;
   try {
     const runs = await db.backtestRun.findMany({
       orderBy: { createdAt: "desc" },
