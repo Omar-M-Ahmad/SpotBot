@@ -98,7 +98,7 @@ pnpm test:evolution
 
 أصبح محرك البحث يستخدم NSGA-II (Pareto ranking + crowding distance) بدلاً من ترتيب الجينومات برقم Fitness واحد. الأهداف تشمل العائد الصافي، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض. الاختيار النهائي داخل Pareto front يظل ترتيباً بحثياً لا دليلاً على الربحية.
 
-لتنزيل بيانات Spot تاريخية من Binance وتشغيل تجربة Genetic Walk-Forward:
+لتنزيل بيانات Spot تاريخية من أرشيف Binance الرسمي والتحقق من checksum، ثم تشغيل تجربة Genetic Walk-Forward:
 
 ```bash
 bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5

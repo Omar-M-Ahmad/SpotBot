@@ -21,6 +21,7 @@ function timestamp(value: string): number {
   const numeric = Number(value);
   const parsed = Number.isFinite(numeric) ? numeric : Date.parse(value);
   if (!Number.isFinite(parsed)) throw new Error(`Invalid candle timestamp: ${value}`);
+  if (parsed >= 100_000_000_000_000) return Math.floor(parsed / 1_000);
   return parsed > 0 && parsed < 100_000_000_000 ? parsed * 1_000 : parsed;
 }
 

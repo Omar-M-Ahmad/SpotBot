@@ -9,7 +9,7 @@
 - `multiobjective.ts`: اختيار NSGA-II بترتيب Pareto وCrowding Distance، مع أهداف العائد الصافي، والعائد المعدل لكفاية العينة، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض.
 - `search.ts`: بحث حتمي متعدد الأهداف مع تخزين درجات الجينومات لتجنب إعادة تقييم الأفراد أنفسهم.
 - `walkforward.ts`: تدريب زمني متزايد، ثم تجميد الجينوم المختار وتقييمه على Fold لاحق لا يدخل في الاختيار.
-- `scripts/download-binance-klines.ts`: تنزيل شموع Spot التاريخية من Binance Public API مع pagination وإعادة المحاولة.
+- `scripts/download-binance-klines.ts`: تنزيل أرشيف Binance Spot الرسمي الشهري من data.binance.vision، مع التحقق من SHA-256 وتحويل طوابع 2025+ من microseconds إلى milliseconds.
 - `scripts/run-genetic-research.ts`: تشغيل Genetic Walk-Forward على CSV وحفظ تقرير يتضمن SHA-256 للبيانات والبذرة والإعدادات ونتائج كل Fold.
 - `scripts/verify-evolution.ts`: اختبارات الحتمية، Pareto front، التنوع، سلامة AST، عدم تسرب المستقبل، المحاسبة، ونتائج Walk-Forward.
 

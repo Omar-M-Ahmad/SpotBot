@@ -1,5 +1,8 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 
 const args: Record<string, string> = {};
 for (let i = 2; i < process.argv.length; i++) {
@@ -15,52 +18,70 @@ const symbol = (args.symbol ?? "BTCUSDT").toUpperCase();
 const interval = args.interval ?? "1h";
 const years = Number(args.years ?? 5);
 const output = resolve(args.output ?? `data/${symbol}_${interval}.csv`);
-const validIntervals = /^(1|3|5|15|30)m$|^(1|2|4|6|8|12)h$|^(1|3)d$|^1w$|^1M$/;
+const validIntervals = /^(1|3|5|15|30)m$|^(1|2|4|6|8|12)h$|^(1|3)d$|^1w$|^1mo$/;
 if (!/^[A-Z0-9]{5,20}$/.test(symbol)) throw new Error("Invalid Binance symbol");
-if (!validIntervals.test(interval)) throw new Error("Unsupported Binance kline interval");
+if (!validIntervals.test(interval)) throw new Error("Unsupported Binance archive interval");
 if (!Number.isFinite(years) || years <= 0 || years > 10) throw new Error("years must be between 0 and 10");
 
-const endTime = Date.now();
-let cursor = endTime - years * 365.25 * 24 * 60 * 60 * 1_000;
-const rows: string[] = ["timestamp,open,high,low,close,volume"];
-let pages = 0;
-while (cursor < endTime) {
-  const url = new URL("https://api.binance.com/api/v3/klines");
-  url.searchParams.set("symbol", symbol);
-  url.searchParams.set("interval", interval);
-  url.searchParams.set("startTime", String(Math.floor(cursor)));
-  url.searchParams.set("endTime", String(endTime));
-  url.searchParams.set("limit", "1000");
+const now = new Date();
+const endMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+const start = new Date(endMonth);
+start.setUTCFullYear(start.getUTCFullYear() - Math.ceil(years));
+const temp = await mkdtemp(join(tmpdir(), "spotbot-binance-"));
+const rows = new Map<number, string>();
+let downloaded = 0;
 
-  let response: Response | undefined;
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    try {
-      response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-      if (response.ok) break;
-      if (response.status !== 429 && response.status < 500) {
-        throw new Error(`Binance API returned HTTP ${response.status}: ${await response.text()}`);
-      }
-    } catch (error) {
-      if (attempt === 4) throw error;
+try {
+  for (const month = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+       month < endMonth;
+       month.setUTCMonth(month.getUTCMonth() + 1)) {
+    const year = month.getUTCFullYear();
+    const monthNumber = String(month.getUTCMonth() + 1).padStart(2, "0");
+    const fileName = `${symbol}-${interval}-${year}-${monthNumber}.zip`;
+    const base = `https://data.binance.vision/data/spot/monthly/klines/${symbol}/${interval}/${fileName}`;
+    const response = await fetch(base, { signal: AbortSignal.timeout(60_000) });
+    if (response.status === 404) {
+      console.log(`Archive not published; skipped ${fileName}`);
+      continue;
     }
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, attempt * 1_000));
+    if (!response.ok) throw new Error(`Binance archive returned HTTP ${response.status} for ${fileName}`);
+    const zip = Buffer.from(await response.arrayBuffer());
+    const checksumResponse = await fetch(`${base}.CHECKSUM`, { signal: AbortSignal.timeout(30_000) });
+    if (!checksumResponse.ok) throw new Error(`Could not retrieve checksum for ${fileName}`);
+    const expectedHash = (await checksumResponse.text()).trim().split(/\s+/)[0].toLowerCase();
+    const actualHash = createHash("sha256").update(zip).digest("hex");
+    if (actualHash !== expectedHash) throw new Error(`Checksum mismatch for ${fileName}`);
+
+    const zipPath = join(temp, fileName);
+    await writeFile(zipPath, zip);
+    const csv = execFileSync("unzip", ["-p", zipPath], {
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    for (const line of csv.trim().split(/\r?\n/)) {
+      if (!line) continue;
+      const cells = line.split(",");
+      if (cells.length < 6) throw new Error(`Malformed kline row in ${fileName}`);
+      let openTime = Number(cells[0]);
+      if (!Number.isFinite(openTime)) throw new Error(`Invalid timestamp in ${fileName}`);
+      // Binance Spot archives use microseconds from 2025-01-01 onward.
+      if (openTime >= 100_000_000_000_000) openTime = Math.floor(openTime / 1_000);
+      else if (openTime < 100_000_000_000) openTime *= 1_000;
+      const values = cells.slice(1, 6).map((value) => value.trim());
+      if (!values.every((value) => Number.isFinite(Number(value)))) {
+        throw new Error(`Invalid OHLCV data in ${fileName}`);
+      }
+      rows.set(openTime, [openTime, ...values].join(","));
+    }
+    downloaded++;
+    console.log(`Verified ${fileName}; accumulated candles=${rows.size}`);
   }
-  if (!response?.ok) throw new Error("Binance historical data request failed after retries");
-  const batch = await response.json() as unknown[][];
-  if (batch.length === 0) break;
-  for (const kline of batch) {
-    rows.push([kline[0], kline[1], kline[2], kline[3], kline[4], kline[5]].join(","));
-  }
-  pages++;
-  const nextCursor = Number(batch[batch.length - 1][0]) + 1;
-  if (!Number.isFinite(nextCursor) || nextCursor <= cursor) throw new Error("Binance pagination did not advance");
-  cursor = nextCursor;
-  console.log(`Downloaded page ${pages}; candles=${rows.length - 1}`);
-  if (batch.length < 1_000) break;
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
+} finally {
+  await rm(temp, { recursive: true, force: true });
 }
 
-if (rows.length < 101) throw new Error("Binance returned fewer than 100 candles; refusing to write an incomplete dataset");
+const ordered = [...rows.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+if (ordered.length < 100) throw new Error("Fewer than 100 verified Binance Spot candles were downloaded");
 await mkdir(dirname(output), { recursive: true });
-await writeFile(output, rows.join("\n") + "\n", "utf8");
-console.log(`Saved ${rows.length - 1} ${symbol} ${interval} candles to ${output}`);
+await writeFile(output, ["timestamp,open,high,low,close,volume", ...ordered].join("\n") + "\n", "utf8");
+console.log(`Saved ${ordered.length} verified ${symbol} Spot ${interval} candles from ${downloaded} monthly archives to ${output}`);
