@@ -16,7 +16,8 @@
     "test:integration": "bun run scripts/verify.ts --integration",
     "test:db": "node scripts/verify-db.mjs",
     "test:security": "bun run scripts/verify-security.ts",
-    "test:research": "bun run scripts/verify-research.ts"
+    "test:research": "bun run scripts/verify-research.ts",
+    "test:risk": "bun run scripts/verify-risk.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
