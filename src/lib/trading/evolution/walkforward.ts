@@ -1,6 +1,7 @@
 import type { Candle } from "../../types";
 import { evaluateGenomeOnCandles, type GenomeBacktestConfig, type GenomeBacktestMetrics } from "./backtest";
 import { runGenomeSearch } from "./search";
+import type { MultiObjectiveScore } from "./multiobjective";
 
 export interface GenomeWalkForwardOptions {
   folds?: number;
@@ -24,6 +25,7 @@ export interface GenomeWalkForwardFold {
   testTo: number;
   selectedGenomeId: string;
   trainFitness: number;
+  trainObjectives: MultiObjectiveScore;
   train: GenomeBacktestMetrics;
   oos: GenomeBacktestMetrics;
 }
@@ -109,7 +111,8 @@ export function runGenomeWalkForwardOnCandles(
       testFrom: candles[testStart].t,
       testTo: candles[testEnd - 1].t,
       selectedGenomeId: search.evolution.best.genome.id,
-      trainFitness: search.evolution.best.fitness,
+      trainFitness: search.evolution.best.objectives.adjustedReturnPct,
+      trainObjectives: search.evolution.best.objectives,
       train: search.bestBacktest.metrics,
       oos: oos.metrics,
     });

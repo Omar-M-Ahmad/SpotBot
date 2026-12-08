@@ -1,0 +1,53 @@
+name: Genetic research validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/lib/trading/evolution/**"
+      - "scripts/download-binance-klines.ts"
+      - "scripts/run-genetic-research.ts"
+      - "scripts/verify-evolution.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/research-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genetic-research-validation
+  cancel-in-progress: false
+
+jobs:
+  historical-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Download two years of Binance Spot BTCUSDT 1h candles
+        run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 2 --output data/BTCUSDT_1h.csv
+      - name: Run deterministic multi-objective genetic walk-forward
+        run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 12 --generations 2 --folds 3 --seed 20261208 --output reports/genetic-walkforward.json
+      - name: Upload historical research report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: genetic-walkforward-btcusdt-1h
+          path: reports/genetic-walkforward.json
+          if-no-files-found: warn
+          retention-days: 14

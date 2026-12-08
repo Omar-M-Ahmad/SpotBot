@@ -92,3 +92,19 @@ pnpm test:evolution
 ## إخلاء مسؤولية
 
 المنصة **محاكاة ورقية بالكامل** على أسعار حقيقية — ليست نصيحة استثمارية، والأداء السابق لا يضمن النتائج المستقبلية. التداول بالعملات الرقمية ينطوي على مخاطر خسارة كاملة لرأس المال.
+
+
+## البحث التطوري متعدد الأهداف
+
+أصبح محرك البحث يستخدم NSGA-II (Pareto ranking + crowding distance) بدلاً من ترتيب الجينومات برقم Fitness واحد. الأهداف تشمل العائد الصافي، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض. الاختيار النهائي داخل Pareto front يظل ترتيباً بحثياً لا دليلاً على الربحية.
+
+لتنزيل بيانات Spot تاريخية من Binance وتشغيل تجربة Genetic Walk-Forward:
+
+```bash
+bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5
+bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 24 --generations 3 --folds 3 --seed 20261208
+```
+
+ينتج التقرير `reports/genetic-walkforward.json` ويتضمن بصمة SHA-256 للبيانات والبذرة وإعدادات التجربة ونتائج كل Fold. البيانات والتقارير المحلية مستثناة من Git. كما ينفذ GitHub Actions تجربة تحقق تاريخية أصغر على BTCUSDT Spot ويحفظ تقريرها كـArtifact.
+
+راجع `docs/phase-2-evolution.md` لبوابة قبول المرحلة الثانية، و`docs/phase-3-research.md` لمقاومة الإفراط في الملاءمة.

@@ -1,24 +1,50 @@
 import type { Candle } from "../../types";
 import { evaluateGenomeOnCandles, type GenomeBacktestConfig, type GenomeBacktestResult } from "./backtest";
-import { evolveStrategies, generateInitialPopulation, type EvolutionOptions, type EvolutionResult } from "./genome";
+import {
+  evolveStrategiesMultiObjective,
+  type MultiObjectiveEvolutionResult,
+  type MultiObjectiveScore,
+} from "./multiobjective";
+import { generateInitialPopulation, type EvolutionOptions, type StrategyGenome } from "./genome";
 
 export interface GenomeSearchOptions extends EvolutionOptions {
   populationSize: number;
   backtest?: GenomeBacktestConfig;
+  minTrades?: number;
 }
 
 export interface GenomeSearchResult {
-  evolution: EvolutionResult;
+  evolution: MultiObjectiveEvolutionResult;
   bestBacktest: GenomeBacktestResult;
 }
 
-/** Runs a reproducible evolutionary search against a supplied historical candle set. */
+/** Reproducible NSGA-II search; the scalar fitness is only a deterministic compatibility rank. */
 export function runGenomeSearch(candles: Candle[], options: GenomeSearchOptions): GenomeSearchResult {
   const initial = generateInitialPopulation(options.populationSize, options.seed);
-  const evaluate = (genome: EvolutionResult["best"]["genome"]): number =>
-    evaluateGenomeOnCandles(genome, candles, options.backtest).fitness;
-
-  const evolution = evolveStrategies(initial, evaluate, options);
+  const minTrades = options.minTrades ?? 5;
+  if (!Number.isInteger(minTrades) || minTrades < 1 || minTrades > 100) {
+    throw new RangeError("minTrades must be an integer between 1 and 100");
+  }
+  const scoreCache = new Map<string, MultiObjectiveScore>();
+  const evaluate = (genome: StrategyGenome): MultiObjectiveScore => {
+    const cached = scoreCache.get(genome.id);
+    if (cached) return cached;
+    const metrics = evaluateGenomeOnCandles(genome, candles, options.backtest).metrics;
+    const tradePenalty = Math.max(0, minTrades - metrics.trades) * 2.5;
+    const objectives: MultiObjectiveScore = {
+      adjustedReturnPct: metrics.returnPct - tradePenalty,
+      returnPct: metrics.returnPct,
+      maxDrawdownPct: metrics.maxDrawdownPct,
+      profitFactor: metrics.profitFactor == null
+        ? (metrics.wins > 0 && metrics.losses === 0 ? 5 : 0)
+        : Math.min(metrics.profitFactor, 5),
+      trades: Math.min(metrics.trades, 30),
+      exposurePct: metrics.exposurePct,
+    };
+    scoreCache.set(genome.id, objectives);
+    return objectives;
+  };
+  const evolution = evolveStrategiesMultiObjective(initial, evaluate, options);
   const bestBacktest = evaluateGenomeOnCandles(evolution.best.genome, candles, options.backtest);
   return { evolution, bestBacktest };
 }

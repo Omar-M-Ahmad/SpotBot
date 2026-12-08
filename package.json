@@ -18,7 +18,9 @@
     "test:security": "bun run scripts/verify-security.ts",
     "test:research": "bun run scripts/verify-research.ts",
     "test:risk": "bun run scripts/verify-risk.ts",
-    "test:evolution": "bun run scripts/verify-evolution.ts"
+    "test:evolution": "bun run scripts/verify-evolution.ts",
+    "data:download": "bun run scripts/download-binance-klines.ts",
+    "research:evolution": "bun run scripts/run-genetic-research.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

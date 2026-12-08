@@ -244,3 +244,13 @@ check(
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
 process.exitCode = failed > 0 ? 1 : 0;
+
+check(
+  "Walk-forward records the selected multi-objective training profile",
+  wf.folds.every((fold) =>
+    Number.isFinite(fold.trainObjectives.adjustedReturnPct) &&
+    fold.trainObjectives.maxDrawdownPct >= 0 &&
+    fold.trainObjectives.trades >= 0
+  ),
+  `folds=${wf.folds.length} include objective vectors`,
+);
