@@ -215,6 +215,21 @@ check(
   `best=${integratedSearch.bestBacktest.genomeId}, fitness=${integratedSearch.bestBacktest.fitness.toFixed(3)}`,
 );
 
+const multiA = runGenomeSearch(candles, {
+  populationSize: 16,
+  generations: 2,
+  seed: 20261208,
+  minTrades: 4,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+const multiB = runGenomeSearch(candles, {
+  populationSize: 16,
+  generations: 2,
+  seed: 20261208,
+  minTrades: 4,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+
 const wf = runGenomeWalkForwardOnCandles(candles, {
   folds: 2,
   initialTrainFraction: 0.5,
@@ -241,9 +256,6 @@ check(
     wf.aggregate.worstFoldDrawdownPct === Math.max(...wf.folds.map((fold) => fold.oos.maxDrawdownPct)),
   `positive folds=${wf.aggregate.positiveFolds}/2`,
 );
-
-console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
-process.exitCode = failed > 0 ? 1 : 0;
 
 check(
   "Walk-forward records the selected multi-objective training profile",
@@ -272,6 +284,25 @@ check(
 );
 check(
   "Walk-forward records whether each selected genome met the training sample floor",
-  wf.aggregate.trainingTradeFloorMetFolds === wf.folds.filter((fold) => fold.trainingTradeFloorMet).length,
+  wf.folds.every((fold) => fold.trainingTradeFloorMet === (fold.trainObjectives.trades >= 20)) &&
+    wf.aggregate.trainingTradeFloorMetFolds === wf.folds.filter((fold) => fold.trainingTradeFloorMet).length,
   `floor met in ${wf.aggregate.trainingTradeFloorMetFolds}/${wf.aggregate.folds} folds`,
 );
+
+check(
+  "Multi-objective evolution produces a valid Pareto front",
+  multiA.evolution.paretoFront.length > 0 &&
+    multiA.evolution.paretoFront.every((item) => item.rank === 0) &&
+    multiA.evolution.best.rank === 0,
+  `front=${multiA.evolution.paretoFront.length}, population=${multiA.evolution.population.length}`,
+);
+check(
+  "Multi-objective evolution is reproducible for a fixed seed",
+  multiA.evolution.population.map((item) => item.genome.id).join(",") ===
+    multiB.evolution.population.map((item) => item.genome.id).join(",") &&
+    multiA.evolution.best.genome.id === multiB.evolution.best.genome.id,
+  `best=${multiA.evolution.best.genome.id}`,
+);
+
+console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
+process.exitCode = failed > 0 ? 1 : 0;
