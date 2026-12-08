@@ -503,7 +503,15 @@ export async function botTick(): Promise<BotTickResult> {
 
       if (lastClosed) {
         // 1) فحص محرك المخاطر — سلطة النقض المطلقة قبل أي قرار
-        const priceNow = await getPrice(cfg.symbol).catch(() => cfg.avgEntry || cfg.balanceQuote);
+        let priceNow: number;
+        try {
+          priceNow = await getPrice(cfg.symbol);
+        } catch (error) {
+          // لا تستخدم سعر الدخول أو الرصيد كبديل لسعر السوق؛ ذلك قد يخفي تراجعاً حقيقياً.
+          actions.push("تعذر تحديث سعر السوق — تم تجاوز هذه الدورة دون أي قرار تداول");
+          await logAudit("risk", "market_price_unavailable", String(error).slice(0, 300));
+          return toState(BOT_ID, actions);
+        }
         const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
         const risk = await assessRisk({
           botId: cfg.id,
