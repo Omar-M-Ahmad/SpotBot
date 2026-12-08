@@ -46,6 +46,10 @@ export function planBuy(args: {
 }): PlannedBuy {
   const { cash, orderUsd, price, feeRate, slippageRate } = args;
   const minNotional = args.minNotional ?? 10;
+  if (![cash, orderUsd, price, feeRate, slippageRate, minNotional].every(Number.isFinite) ||
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1 || minNotional < 0) {
+    return { qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
+  }
   if (!(price > 0) || !Number.isFinite(price)) {
     return { qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: "سعر غير صالح" };
   }
@@ -89,6 +93,10 @@ export function planSell(args: {
   slippageRate: number;
 }): PlannedSell {
   const { qty, price, feeRate, slippageRate } = args;
+  if (![qty, price, feeRate, slippageRate].every(Number.isFinite) ||
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1) {
+    return { notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
+  }
   if (!(qty > 0) || !(price > 0)) {
     return { notional: 0, fee: 0, netProceeds: 0, execPrice: price, ok: false, rejectReason: "لا يوجد مركز" };
   }
@@ -96,6 +104,35 @@ export function planSell(args: {
   const notional = qty * execPrice;
   const fee = notional * feeRate;
   return { notional, fee, netProceeds: notional - fee, execPrice, ok: true };
+}
+
+/**
+ * محاسبة الصفقة المغلقة بعد احتساب رسوم الدخول والخروج.
+ * exitNetProceeds يجب أن يكون صافي حصيلة البيع بعد رسوم الخروج.
+ */
+export function calculateRoundTripPnl(args: {
+  qty: number;
+  entryPrice: number;
+  entryFee: number;
+  exitNetProceeds: number;
+}): { entryNotional: number; totalEntryCost: number; netPnl: number; pnlPct: number } {
+  const { qty, entryPrice, entryFee, exitNetProceeds } = args;
+  if (![qty, entryPrice, entryFee, exitNetProceeds].every(Number.isFinite) ||
+      qty <= 0 || entryPrice <= 0 || entryFee < 0 || exitNetProceeds < 0) {
+    throw new RangeError("بيانات محاسبة الصفقة غير صالحة");
+  }
+  const entryNotional = qty * entryPrice;
+  const totalEntryCost = entryNotional + entryFee;
+  const netPnl = exitNetProceeds - totalEntryCost;
+  if (![entryNotional, totalEntryCost, netPnl].every(Number.isFinite)) {
+    throw new RangeError("نتيجة محاسبة الصفقة خارج النطاق العددي");
+  }
+  return {
+    entryNotional,
+    totalEntryCost,
+    netPnl,
+    pnlPct: totalEntryCost > 0 ? (netPnl / totalEntryCost) * 100 : 0,
+  };
 }
 
 /**
