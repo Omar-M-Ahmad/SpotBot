@@ -3,6 +3,7 @@ import {
   ADMIN_SESSION_COOKIE,
   clientIp,
   rateLimit,
+  logAudit,
 } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
@@ -27,6 +28,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "طلب من مصدر غير مصرح" }, { status: 403 });
   }
 
+  await logAudit("auth", "admin_logout");
   const response = NextResponse.json({ ok: true });
   response.cookies.set({
     name: ADMIN_SESSION_COOKIE,
