@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import ZAI from "z-ai-web-dev-sdk";
+import { guardMutation } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -36,6 +37,8 @@ ${context}`;
 }
 
 export async function POST(req: NextRequest) {
+  const denied = await guardMutation(req, "ai_analyze", { maxRequests: 5, windowMs: 60_000 });
+  if (denied) return denied;
   try {
     const body = (await req.json()) as AnalyzeBody;
     if (!body || typeof body.metrics !== "object" || body.metrics == null) {
