@@ -1,6 +1,6 @@
 // ===== طبقة الأمان: تحقق صارم + حد معدل + حماية المصدر + سجل تدقيق =====
 
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -94,18 +94,20 @@ export function clientIp(req: Request): string {
 // ---------- مصادقة الإدارة ----------
 
 export const ADMIN_SESSION_COOKIE = "spotbot_admin";
+export const ADMIN_SESSION_TTL_SECONDS = 12 * 60 * 60;
 
-function readAdminCredential(req: Request): string | null {
-  const headerToken = req.headers.get("x-admin-token");
-  if (headerToken) return headerToken;
+function constantTimeMatch(candidate: string, expected: string): boolean {
+  const candidateBytes = Buffer.from(candidate, "utf8");
+  const expectedBytes = Buffer.from(expected, "utf8");
+  return candidateBytes.length === expectedBytes.length && timingSafeEqual(candidateBytes, expectedBytes);
+}
 
-  const cookieHeader = req.headers.get("cookie") ?? "";
-  for (const part of cookieHeader.split(";")) {
+function readCookie(req: Request, name: string): string | null {
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
     const separator = part.indexOf("=");
-    if (separator < 0 || part.slice(0, separator).trim() !== ADMIN_SESSION_COOKIE) continue;
-    const rawValue = part.slice(separator + 1).trim();
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
     try {
-      return decodeURIComponent(rawValue);
+      return decodeURIComponent(part.slice(separator + 1).trim());
     } catch {
       return null;
     }
@@ -115,11 +117,43 @@ function readAdminCredential(req: Request): string | null {
 
 export function verifyAdminToken(candidate: string | null | undefined): boolean {
   const expected = process.env.ADMIN_TOKEN;
-  if (!expected || !candidate) return false;
+  return Boolean(expected && candidate && constantTimeMatch(candidate, expected));
+}
 
-  const expectedBytes = Buffer.from(expected, "utf8");
-  const candidateBytes = Buffer.from(candidate, "utf8");
-  return expectedBytes.length === candidateBytes.length && timingSafeEqual(expectedBytes, candidateBytes);
+/** إصدار جلسة موقعة قصيرة العمر؛ لا نضع كلمة مرور الإدارة نفسها داخل الكوكي. */
+export function createAdminSessionToken(now = Date.now()): string {
+  const secret = process.env.ADMIN_TOKEN;
+  if (!secret) throw new Error("ADMIN_TOKEN is not configured");
+  const expiresAt = Math.floor(now / 1000) + ADMIN_SESSION_TTL_SECONDS;
+  const nonce = randomBytes(16).toString("base64url");
+  const payload = `${expiresAt}.${nonce}`;
+  const signature = createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyAdminSessionToken(token: string | null | undefined, now = Date.now()): boolean {
+  const secret = process.env.ADMIN_TOKEN;
+  if (!secret || !token) return false;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [expiresAtRaw, nonce, signature] = parts;
+  if (!/^\d+$/.test(expiresAtRaw) || !/^[A-Za-z0-9_-]{20,30}$/.test(nonce) || !signature) return false;
+
+  const expiresAt = Number(expiresAtRaw);
+  const nowSeconds = Math.floor(now / 1000);
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowSeconds ||
+      expiresAt > nowSeconds + ADMIN_SESSION_TTL_SECONDS + 60) return false;
+
+  const payload = `${expiresAtRaw}.${nonce}`;
+  const expected = createHmac("sha256", secret).update(payload).digest("base64url");
+  return constantTimeMatch(signature, expected);
+}
+
+export function isAdminAuthenticated(req: Request): boolean {
+  const headerToken = req.headers.get("x-admin-token");
+  if (headerToken && verifyAdminToken(headerToken)) return true;
+  return verifyAdminSessionToken(readCookie(req, ADMIN_SESSION_COOKIE));
 }
 
 async function requireAdmin(req: Request, routeKey: string): Promise<NextResponse | null> {
@@ -134,7 +168,7 @@ async function requireAdmin(req: Request, routeKey: string): Promise<NextRespons
     return null;
   }
 
-  if (!verifyAdminToken(readAdminCredential(req))) {
+  if (!isAdminAuthenticated(req)) {
     await logAudit("security", "admin_token_rejected", routeKey);
     return NextResponse.json({ error: "يتطلب هذا الإجراء تسجيل دخول الإدارة" }, { status: 401 });
   }
