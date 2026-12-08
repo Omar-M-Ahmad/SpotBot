@@ -13,7 +13,8 @@
     "db:validate": "prisma validate",
     "typecheck": "tsc --noEmit",
     "test": "bun run scripts/verify.ts --offline",
-    "test:integration": "bun run scripts/verify.ts --integration"
+    "test:integration": "bun run scripts/verify.ts --integration",
+    "test:db": "node scripts/verify-db.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

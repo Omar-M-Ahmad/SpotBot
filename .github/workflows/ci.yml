@@ -44,5 +44,7 @@ jobs:
         run: pnpm lint
       - name: Deterministic tests
         run: pnpm test
+      - name: Database transaction and concurrency tests
+        run: pnpm test:db
       - name: Production build
         run: pnpm build
