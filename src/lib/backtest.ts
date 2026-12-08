@@ -57,6 +57,13 @@ export async function runBacktest(input: BacktestInput): Promise<BacktestResult>
   const slippageRate = input.slippageRate ?? 0.0005;
   const useAdaptive = input.useAdaptive === true;
 
+  if (!Number.isFinite(initialCapital) || initialCapital <= 0 ||
+      !Number.isFinite(quoteOrderUsd) || quoteOrderUsd <= 0 ||
+      !Number.isFinite(feeRate) || feeRate < 0 || feeRate >= 1 ||
+      !Number.isFinite(slippageRate) || slippageRate < 0 || slippageRate >= 1) {
+    throw new RangeError("إعدادات رأس المال أو الرسوم أو الانزلاق غير صالحة للاختبار الرجعي");
+  }
+
   const strategy = getStrategy(input.strategyId);
   const params: Record<string, number> = { ...defaultParams(strategy), ...(input.params ?? {}) };
 

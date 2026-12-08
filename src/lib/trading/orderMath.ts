@@ -47,7 +47,7 @@ export function planBuy(args: {
   const { cash, orderUsd, price, feeRate, slippageRate } = args;
   const minNotional = args.minNotional ?? 10;
   if (![cash, orderUsd, price, feeRate, slippageRate, minNotional].every(Number.isFinite) ||
-      feeRate < 0 || slippageRate < 0 || slippageRate >= 1 || minNotional < 0) {
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1 || minNotional < 0) {
     return { qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
   }
   if (!(price > 0) || !Number.isFinite(price)) {
@@ -94,7 +94,7 @@ export function planSell(args: {
 }): PlannedSell {
   const { qty, price, feeRate, slippageRate } = args;
   if (![qty, price, feeRate, slippageRate].every(Number.isFinite) ||
-      feeRate < 0 || slippageRate < 0 || slippageRate >= 1) {
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1) {
     return { notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
   }
   if (!(qty > 0) || !(price > 0)) {
@@ -124,6 +124,9 @@ export function calculateRoundTripPnl(args: {
   const entryNotional = qty * entryPrice;
   const totalEntryCost = entryNotional + entryFee;
   const netPnl = exitNetProceeds - totalEntryCost;
+  if (![entryNotional, totalEntryCost, netPnl].every(Number.isFinite)) {
+    throw new RangeError("نتيجة محاسبة الصفقة خارج النطاق العددي");
+  }
   return {
     entryNotional,
     totalEntryCost,

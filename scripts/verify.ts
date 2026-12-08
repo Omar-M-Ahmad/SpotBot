@@ -92,6 +92,7 @@ console.log("\n=== 1) صحة الرياضيات المالية: الرسوم د�
   let invalidRejected = true;
   for (const p of [
     planBuy({ cash: 1000, orderUsd: 500, price: 100, feeRate: -0.01, slippageRate: 0.001 }),
+    planBuy({ cash: 1000, orderUsd: 500, price: 100, feeRate: 1, slippageRate: 0.001 }),
     planBuy({ cash: 1000, orderUsd: 500, price: 100, feeRate: 0.001, slippageRate: 1 }),
     planSell({ qty: 1, price: 100, feeRate: Number.NaN, slippageRate: 0.001 }),
   ]) if (p.ok) invalidRejected = false;
