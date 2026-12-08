@@ -24,7 +24,7 @@ const previousNodeEnv = process.env.NODE_ENV;
 const previousAdminToken = process.env.ADMIN_TOKEN;
 
 try {
-  process.env.NODE_ENV = "production";
+  Reflect.set(process.env, "NODE_ENV", "production");
   delete process.env.ADMIN_TOKEN;
 
   console.log("\n=== Security baseline: mutation authentication ===");
@@ -102,8 +102,8 @@ try {
     `first=${first?.status ?? "allowed"}, second=${second?.status ?? "allowed"}`,
   );
 } finally {
-  if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-  else process.env.NODE_ENV = previousNodeEnv;
+  if (previousNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV");
+  else Reflect.set(process.env, "NODE_ENV", previousNodeEnv);
 
   if (previousAdminToken === undefined) delete process.env.ADMIN_TOKEN;
   else process.env.ADMIN_TOKEN = previousAdminToken;
