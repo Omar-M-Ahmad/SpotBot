@@ -262,3 +262,16 @@ check(
     wf.aggregate.benchmarkOutperformanceFolds === wf.folds.filter((fold) => fold.oos.returnPct > fold.oos.benchmarkPct).length,
   `strategy beat benchmark in ${wf.aggregate.benchmarkOutperformanceFolds}/${wf.aggregate.folds} folds`,
 );
+
+check(
+  "Multi-objective search explicitly penalizes genomes below the minimum training trade count",
+  multiA.evolution.population.every((item) =>
+    item.objectives.trades >= 4 || item.objectives.adjustedReturnPct < -900
+  ),
+  `trade-floor violations penalized; floor=4`,
+);
+check(
+  "Walk-forward records whether each selected genome met the training sample floor",
+  wf.aggregate.trainingTradeFloorMetFolds === wf.folds.filter((fold) => fold.trainingTradeFloorMet).length,
+  `floor met in ${wf.aggregate.trainingTradeFloorMetFolds}/${wf.aggregate.folds} folds`,
+);

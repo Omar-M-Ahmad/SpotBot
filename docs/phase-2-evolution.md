@@ -6,7 +6,7 @@
 
 - `genome.ts`: لغة استراتيجية آمنة قائمة على AST، وميزات محدودة، والتحقق من القواعد، وتوليد السكان، والطفرات، والتهجين، وحفظ lineage.
 - `backtest.ts`: محاكاة Spot ورقية مع تنفيذ إشارة الشمعة المغلقة على افتتاح الشمعة التالية، ومحاسبة رسوم الشراء والبيع والانزلاق.
-- `multiobjective.ts`: اختيار NSGA-II بترتيب Pareto وCrowding Distance، مع أهداف العائد الصافي، والعائد المعدل لكفاية العينة، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض.
+- `multiobjective.ts`: اختيار NSGA-II بترتيب Pareto وCrowding Distance، مع أهداف العائد الصافي، والعائد المعدل لكفاية العينة، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض، مع حد أدنى لعينة التدريب لتجنب اختيار جينومات قليلة الصفقات.
 - `search.ts`: بحث حتمي متعدد الأهداف مع تخزين درجات الجينومات لتجنب إعادة تقييم الأفراد أنفسهم.
 - `walkforward.ts`: تدريب زمني متزايد، ثم تجميد الجينوم المختار وتقييمه على Fold لاحق لا يدخل في الاختيار.
 - `scripts/download-binance-klines.ts`: تنزيل أرشيف Binance Spot الرسمي الشهري من data.binance.vision، مع التحقق من SHA-256 وتحويل طوابع 2025+ من microseconds إلى milliseconds.
@@ -17,7 +17,7 @@
 
 ```bash
 bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5
-bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 100 --generations 10 --folds 5 --seed 20261208
+bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 100 --generations 10 --folds 5 --min-trades 20 --seed 20261208
 ```
 
 الملف الخام والتقرير المحلي لا يُرفعان إلى Git. يوجد Workflow بحثي ينزّل بيانات BTCUSDT Spot لمدة سنتين ويشغّل تجربة ثابتة عند تحديث محرك التطور، ثم يحفظ التقرير كـArtifact في GitHub Actions.

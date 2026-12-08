@@ -21,7 +21,7 @@ export interface GenomeSearchResult {
 /** Reproducible NSGA-II search; the scalar fitness is only a deterministic compatibility rank. */
 export function runGenomeSearch(candles: Candle[], options: GenomeSearchOptions): GenomeSearchResult {
   const initial = generateInitialPopulation(options.populationSize, options.seed);
-  const minTrades = options.minTrades ?? 5;
+  const minTrades = options.minTrades ?? 20;
   if (!Number.isInteger(minTrades) || minTrades < 1 || minTrades > 100) {
     throw new RangeError("minTrades must be an integer between 1 and 100");
   }
@@ -30,9 +30,11 @@ export function runGenomeSearch(candles: Candle[], options: GenomeSearchOptions)
     const cached = scoreCache.get(genome.id);
     if (cached) return cached;
     const metrics = evaluateGenomeOnCandles(genome, candles, options.backtest).metrics;
-    const tradePenalty = Math.max(0, minTrades - metrics.trades) * 2.5;
+    const adjustedReturnPct = metrics.trades >= minTrades
+      ? metrics.returnPct
+      : -1_000 + metrics.trades + metrics.returnPct / 1_000;
     const objectives: MultiObjectiveScore = {
-      adjustedReturnPct: metrics.returnPct - tradePenalty,
+      adjustedReturnPct,
       returnPct: metrics.returnPct,
       maxDrawdownPct: metrics.maxDrawdownPct,
       profitFactor: metrics.profitFactor == null

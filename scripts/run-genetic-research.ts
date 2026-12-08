@@ -71,6 +71,7 @@ async function main(): Promise<void> {
   const generations = Number(args.generations ?? 10);
   const folds = Number(args.folds ?? 3);
   const seed = Number(args.seed ?? 20261208);
+  const minTrades = Number(args["min-trades"] ?? 20);
   const feeRate = Number(args.fee ?? 0.001);
   const slippageRate = Number(args.slippage ?? 0.0005);
   const result = runGenomeWalkForwardOnCandles(candles, {
@@ -79,6 +80,7 @@ async function main(): Promise<void> {
     populationSize,
     generations,
     seed,
+    minTrades,
     backtest: { initialCapital: 10_000, quoteOrderUsd: 2_000, feeRate, slippageRate },
   });
   const report = {
@@ -92,7 +94,7 @@ async function main(): Promise<void> {
       from: candles[0].t,
       to: candles[candles.length - 1].t,
     },
-    config: { populationSize, generations, folds, seed, feeRate, slippageRate },
+    config: { populationSize, generations, folds, seed, minTrades, feeRate, slippageRate },
     result,
     interpretation: "Research output only. OOS performance is historical and does not establish future profitability.",
   };
@@ -105,6 +107,7 @@ async function main(): Promise<void> {
   console.log(`Positive folds: ${result.aggregate.positiveFolds}/${folds}`);
   console.log(`Benchmark mean return: ${result.aggregate.benchmarkMeanReturnPct.toFixed(3)}%`);
   console.log(`Strategy beat benchmark: ${result.aggregate.benchmarkOutperformanceFolds}/${folds} folds`);
+  console.log(`Training trade floor met: ${result.aggregate.trainingTradeFloorMetFolds}/${folds} folds (minimum ${minTrades})`);
   console.log(`Report: ${output}`);
 }
 

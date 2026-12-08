@@ -9,6 +9,7 @@ export interface GenomeWalkForwardOptions {
   populationSize: number;
   generations: number;
   seed: number;
+  minTrades?: number;
   mutationRate?: number;
   crossoverRate?: number;
   eliteCount?: number;
@@ -26,6 +27,7 @@ export interface GenomeWalkForwardFold {
   selectedGenomeId: string;
   trainFitness: number;
   trainObjectives: MultiObjectiveScore;
+  trainingTradeFloorMet: boolean;
   train: GenomeBacktestMetrics;
   oos: GenomeBacktestMetrics;
 }
@@ -45,6 +47,7 @@ export interface GenomeWalkForwardResult {
     benchmarkMeanReturnPct: number;
     benchmarkCombinedReturnPct: number;
     benchmarkOutperformanceFolds: number;
+    trainingTradeFloorMetFolds: number;
   };
   candlesUsed: number;
 }
@@ -93,6 +96,7 @@ export function runGenomeWalkForwardOnCandles(
       populationSize: options.populationSize,
       generations: options.generations,
       seed: foldSeed,
+      minTrades: options.minTrades,
       mutationRate: options.mutationRate,
       crossoverRate: options.crossoverRate,
       eliteCount: options.eliteCount,
@@ -116,6 +120,7 @@ export function runGenomeWalkForwardOnCandles(
       selectedGenomeId: search.evolution.best.genome.id,
       trainFitness: search.evolution.best.objectives.adjustedReturnPct,
       trainObjectives: search.evolution.best.objectives,
+      trainingTradeFloorMet: search.evolution.best.objectives.trades >= (options.minTrades ?? 20),
       train: search.bestBacktest.metrics,
       oos: oos.metrics,
     });
@@ -143,6 +148,7 @@ export function runGenomeWalkForwardOnCandles(
       benchmarkMeanReturnPct: benchmarkReturns.reduce((sum, value) => sum + value, 0) / folds,
       benchmarkCombinedReturnPct: benchmarkCombined * 100,
       benchmarkOutperformanceFolds: foldsResults.filter((fold) => fold.oos.returnPct > fold.oos.benchmarkPct).length,
+      trainingTradeFloorMetFolds: foldsResults.filter((fold) => fold.trainingTradeFloorMet).length,
     },
     candlesUsed: candles.length,
   };

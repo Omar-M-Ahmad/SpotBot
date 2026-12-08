@@ -96,13 +96,13 @@ pnpm test:evolution
 
 ## البحث التطوري متعدد الأهداف
 
-أصبح محرك البحث يستخدم NSGA-II (Pareto ranking + crowding distance) بدلاً من ترتيب الجينومات برقم Fitness واحد. الأهداف تشمل العائد الصافي، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض. الاختيار النهائي داخل Pareto front يظل ترتيباً بحثياً لا دليلاً على الربحية.
+أصبح محرك البحث يستخدم NSGA-II (Pareto ranking + crowding distance) بدلاً من ترتيب الجينومات برقم Fitness واحد. الأهداف تشمل العائد الصافي، والتراجع، وProfit Factor، وعدد الصفقات، والتعرض، مع حد أدنى لعدد صفقات التدريب. الاختيار النهائي داخل Pareto front يظل ترتيباً بحثياً لا دليلاً على الربحية.
 
 لتنزيل بيانات Spot تاريخية من أرشيف Binance الرسمي والتحقق من checksum، ثم تشغيل تجربة Genetic Walk-Forward:
 
 ```bash
 bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5
-bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 100 --generations 10 --folds 5 --seed 20261208
+bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 100 --generations 10 --folds 5 --min-trades 20 --seed 20261208
 ```
 
 ينتج التقرير `reports/genetic-walkforward.json` ويتضمن بصمة SHA-256 للبيانات والبذرة وإعدادات التجربة ونتائج كل Fold. البيانات والتقارير المحلية مستثناة من Git. كما ينفذ GitHub Actions تجربة تحقق تاريخية أصغر على BTCUSDT Spot ويحفظ تقريرها كـArtifact.
