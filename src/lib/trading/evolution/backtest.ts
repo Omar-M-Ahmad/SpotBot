@@ -1,0 +1,231 @@
+import { computeGenomeSignals, type StrategyGenome } from "./genome";
+import { calculateRoundTripPnl, planBuy, planSell } from "../orderMath";
+import type { Candle } from "../../types";
+
+export interface GenomeBacktestConfig {
+  initialCapital?: number;
+  quoteOrderUsd?: number;
+  feeRate?: number;
+  slippageRate?: number;
+}
+
+export interface GenomeTrade {
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  qty: number;
+  entryFee: number;
+  exitFee: number;
+  netPnl: number;
+  pnlPct: number;
+}
+
+export interface GenomeBacktestMetrics {
+  initialCapital: number;
+  finalEquity: number;
+  returnPct: number;
+  maxDrawdownPct: number;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  profitFactor: number | null;
+  totalFees: number;
+  exposurePct: number;
+}
+
+export interface GenomeBacktestResult {
+  genomeId: string;
+  metrics: GenomeBacktestMetrics;
+  trades: GenomeTrade[];
+  fitness: number;
+  executionModel: "closed-candle signal, next-candle open fill";
+}
+
+interface Position {
+  qty: number;
+  entryPrice: number;
+  entryFee: number;
+  entryTime: number;
+}
+
+export function evaluateGenomeOnCandles(
+  genome: StrategyGenome,
+  candles: Candle[],
+  config: GenomeBacktestConfig = {},
+): GenomeBacktestResult {
+  const initialCapital = config.initialCapital ?? 10_000;
+  const quoteOrderUsd = config.quoteOrderUsd ?? 2_000;
+  const feeRate = config.feeRate ?? 0.001;
+  const slippageRate = config.slippageRate ?? 0.0005;
+
+  if (![initialCapital, quoteOrderUsd, feeRate, slippageRate].every(Number.isFinite) ||
+      initialCapital <= 0 || quoteOrderUsd <= 0 ||
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1) {
+    throw new RangeError("invalid genome backtest capital, order size, fee or slippage");
+  }
+  if (candles.length < 30) throw new RangeError("at least 30 closed candles are required");
+
+  const { signals } = computeGenomeSignals(genome, candles);
+  let cash = initialCapital;
+  let position: Position | null = null;
+  let peakEquity = initialCapital;
+  let maxDrawdownPct = 0;
+  let totalFees = 0;
+  let exposureCandles = 0;
+  let wins = 0;
+  let losses = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  const trades: GenomeTrade[] = [];
+
+  const closePosition = (candle: Candle): void => {
+    if (!position) return;
+    const sell = planSell({
+      qty: position.qty,
+      price: candle.o,
+      feeRate,
+      slippageRate,
+    });
+    if (!sell.ok) return;
+    const pnl = calculateRoundTripPnl({
+      qty: position.qty,
+      entryPrice: position.entryPrice,
+      entryFee: position.entryFee,
+      exitNetProceeds: sell.netProceeds,
+    });
+    cash += sell.netProceeds;
+    totalFees += sell.fee;
+    trades.push({
+      entryTime: position.entryTime,
+      exitTime: candle.t,
+      entryPrice: position.entryPrice,
+      exitPrice: sell.execPrice,
+      qty: position.qty,
+      entryFee: position.entryFee,
+      exitFee: sell.fee,
+      netPnl: pnl.netPnl,
+      pnlPct: pnl.pnlPct,
+    });
+    if (pnl.netPnl > 0) {
+      wins++;
+      grossWin += pnl.netPnl;
+    } else {
+      losses++;
+      grossLoss += Math.abs(pnl.netPnl);
+    }
+    position = null;
+  };
+
+  // Signal at candle i-1 is filled at candle i open: no same-candle or future fill.
+  for (let i = 1; i < candles.length; i++) {
+    const candle = candles[i];
+    const action = signals[i - 1];
+
+    if (action === "BUY" && !position) {
+      const buy = planBuy({
+        cash,
+        orderUsd: quoteOrderUsd,
+        price: candle.o,
+        feeRate,
+        slippageRate,
+      });
+      if (buy.ok) {
+        cash -= buy.totalDebit;
+        totalFees += buy.fee;
+        position = {
+          qty: buy.qty,
+          entryPrice: buy.execPrice,
+          entryFee: buy.fee,
+          entryTime: candle.t,
+        };
+      }
+    } else if (action === "SELL" && position) {
+      closePosition(candle);
+    }
+
+    const equity = cash + (position ? position.qty * candle.c : 0);
+    if (equity > peakEquity) peakEquity = equity;
+    if (peakEquity > 0) {
+      maxDrawdownPct = Math.max(maxDrawdownPct, ((peakEquity - equity) / peakEquity) * 100);
+    }
+    if (position) exposureCandles++;
+  }
+
+  // Mark any open position to the final close and include its exit fee.
+  if (position) {
+    const last = candles[candles.length - 1];
+    const sell = planSell({
+      qty: position.qty,
+      price: last.c,
+      feeRate,
+      slippageRate,
+    });
+    if (sell.ok) {
+      const pnl = calculateRoundTripPnl({
+        qty: position.qty,
+        entryPrice: position.entryPrice,
+        entryFee: position.entryFee,
+        exitNetProceeds: sell.netProceeds,
+      });
+      cash += sell.netProceeds;
+      totalFees += sell.fee;
+      trades.push({
+        entryTime: position.entryTime,
+        exitTime: last.t,
+        entryPrice: position.entryPrice,
+        exitPrice: sell.execPrice,
+        qty: position.qty,
+        entryFee: position.entryFee,
+        exitFee: sell.fee,
+        netPnl: pnl.netPnl,
+        pnlPct: pnl.pnlPct,
+      });
+      if (pnl.netPnl > 0) {
+        wins++;
+        grossWin += pnl.netPnl;
+      } else {
+        losses++;
+        grossLoss += Math.abs(pnl.netPnl);
+      }
+      position = null;
+    }
+  }
+
+  const finalEquity = cash;
+  if (peakEquity > 0) {
+    maxDrawdownPct = Math.max(maxDrawdownPct, ((peakEquity - finalEquity) / peakEquity) * 100);
+  }
+  const tradeCount = trades.length;
+  const returnPct = ((finalEquity - initialCapital) / initialCapital) * 100;
+  const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? null : null;
+  const metrics: GenomeBacktestMetrics = {
+    initialCapital,
+    finalEquity,
+    returnPct,
+    maxDrawdownPct,
+    trades: tradeCount,
+    wins,
+    losses,
+    winRatePct: tradeCount > 0 ? (wins / tradeCount) * 100 : 0,
+    profitFactor,
+    totalFees,
+    exposurePct: (exposureCandles / Math.max(1, candles.length - 1)) * 100,
+  };
+
+  // Preliminary scalar ranking only. Robust multi-objective selection belongs to phase 3.
+  const pfBonus = profitFactor == null ? 0 : Math.min(profitFactor, 3) * 0.25;
+  const lowSamplePenalty = tradeCount === 0 ? 100 : tradeCount < 5 ? (5 - tradeCount) * 2 : 0;
+  const fitness = tradeCount === 0
+    ? -100
+    : returnPct - 1.25 * maxDrawdownPct + pfBonus - lowSamplePenalty;
+
+  return {
+    genomeId: genome.id,
+    metrics,
+    trades,
+    fitness,
+    executionModel: "closed-candle signal, next-candle open fill",
+  };
+}
