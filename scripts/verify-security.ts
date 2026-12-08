@@ -1,4 +1,11 @@
+import { db } from "../src/lib/db";
 import { guardMutation } from "../src/lib/security/guard";
+
+const TEST_ADMIN_TOKEN = "spotbot-security-test-secret-0123456789";
+Object.defineProperty(db.auditLog, "create", {
+  configurable: true,
+  value: async () => ({}),
+});
 
 let passed = 0;
 let failed = 0;
@@ -39,7 +46,7 @@ try {
     `status=${missingConfiguration?.status ?? "allowed"}`,
   );
 
-  process.env.ADMIN_TOKEN = "spotbot-security-test-secret";
+  process.env.ADMIN_TOKEN = TEST_ADMIN_TOKEN;
 
   const noToken = await guardMutation(
     request({ origin: "https://spotbot.test" }),
@@ -62,7 +69,7 @@ try {
   );
 
   const validToken = await guardMutation(
-    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    request({ origin: "https://spotbot.test", "x-admin-token": TEST_ADMIN_TOKEN }),
     "security:valid-token",
   );
   check(
