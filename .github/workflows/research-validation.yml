@@ -39,8 +39,8 @@ jobs:
         uses: oven-sh/setup-bun@v2
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Download two years of checksum-verified Binance Spot BTCUSDT 1h archives
-        run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 2 --output data/BTCUSDT_1h.csv
+      - name: Download five years of checksum-verified Binance Spot BTCUSDT 1h archives
+        run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
       - name: Run deterministic multi-objective genetic walk-forward
         run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 64 --generations 8 --folds 5 --seed 20261208 --output reports/genetic-walkforward.json
       - name: Upload historical research report
