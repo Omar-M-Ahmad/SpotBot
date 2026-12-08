@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { detectRegime } from "@/lib/trading/regime";
 import type { RegimeResult } from "@/lib/trading/regime";
@@ -6,10 +6,13 @@ import { createPrismaLearningStore } from "@/lib/trading/learning/store";
 import { ensureWeightsComplete, INITIAL_WEIGHTS } from "@/lib/trading/learning/experts";
 import { initialOlrState } from "@/lib/trading/learning/onlineLR";
 import { getKlines, isInterval } from "@/lib/market";
+import { guardRead } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const denied = await guardRead(req, "intelligence");
+  if (denied) return denied;
   try {
     const cfg = await db.botConfig.findUnique({ where: { id: "main" } });
     const interval = cfg && isInterval(cfg.interval) ? cfg.interval : "1h";
