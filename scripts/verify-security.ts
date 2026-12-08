@@ -1,5 +1,5 @@
 import { db } from "../src/lib/db";
-import { guardMutation } from "../src/lib/security/guard";
+import { createAdminSessionToken, guardMutation, guardRead, verifyAdminSessionToken } from "../src/lib/security/guard";
 
 const TEST_ADMIN_TOKEN = "spotbot-security-test-secret-0123456789";
 Object.defineProperty(db.auditLog, "create", {
@@ -46,7 +46,34 @@ try {
     `status=${missingConfiguration?.status ?? "allowed"}`,
   );
 
+  process.env.ADMIN_TOKEN = "too-short";
+  const weakConfiguration = await guardMutation(
+    request({ origin: "https://spotbot.test" }),
+    "security:weak-admin-config",
+  );
+  check(
+    "Production rejects weak admin secrets shorter than 32 bytes",
+    weakConfiguration?.status === 503,
+    `status=${weakConfiguration?.status ?? "allowed"}`,
+  );
+
   process.env.ADMIN_TOKEN = TEST_ADMIN_TOKEN;
+  const sessionToken = createAdminSessionToken();
+  check(
+    "Signed admin session is valid",
+    verifyAdminSessionToken(sessionToken),
+    "valid HMAC and unexpired timestamp",
+  );
+  check(
+    "Expired admin session is rejected",
+    !verifyAdminSessionToken(sessionToken, Date.now() + 13 * 60 * 60 * 1000),
+    "expiry is enforced",
+  );
+  check(
+    "Tampered admin session is rejected",
+    !verifyAdminSessionToken(sessionToken.slice(0, -1) + (sessionToken.endsWith("a") ? "b" : "a")),
+    "signature mismatch",
+  );
 
   const noToken = await guardMutation(
     request({ origin: "https://spotbot.test" }),
@@ -79,7 +106,7 @@ try {
   );
 
   const cookieToken = await guardMutation(
-    request({ origin: "https://spotbot.test", cookie: `spotbot_admin=${TEST_ADMIN_TOKEN}` }),
+    request({ origin: "https://spotbot.test", cookie: `spotbot_admin=${sessionToken}` }),
     "security:cookie-token",
   );
   check(
@@ -117,6 +144,23 @@ try {
     "Mutation rate limit rejects requests beyond the configured threshold",
     first === null && second?.status === 429,
     `first=${first?.status ?? "allowed"}, second=${second?.status ?? "allowed"}`,
+  );
+
+  const readDenied = await guardRead(request(), "security:private-read");
+  check(
+    "Private read endpoint rejects unauthenticated requests",
+    readDenied?.status === 401,
+    `status=${readDenied?.status ?? "allowed"}`,
+  );
+
+  const readAllowed = await guardRead(
+    request({ cookie: `spotbot_admin=${sessionToken}` }),
+    "security:private-read-cookie",
+  );
+  check(
+    "Private read endpoint accepts a valid admin session",
+    readAllowed === null,
+    `status=${readAllowed?.status ?? "allowed"}`,
   );
 } finally {
   if (previousNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV");
