@@ -9,7 +9,7 @@
 import { getKlines, intervalInfo } from "./market";
 import { atr } from "./indicators";
 import { defaultParams, getStrategy } from "./strategies";
-import { planBuy, planSell, rMultiple, excursion } from "./trading/orderMath";
+import { planBuy, planSell, rMultiple, excursion, calculateRoundTripPnl } from "./trading/orderMath";
 import { getHistoricalCandles } from "./trading/marketHistory";
 import { createMemoryLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade, ENSEMBLE_THRESHOLD } from "./trading/learning/pipeline";
@@ -35,6 +35,7 @@ interface VetoShadow {
 interface SimPosition {
   qty: number;
   avgEntry: number;
+  entryFee: number;
   entryExecIdx: number;
   entryDecision: {
     regime: string;
@@ -137,6 +138,7 @@ export async function runBacktest(input: BacktestInput): Promise<BacktestResult>
     sim.pos = {
       qty: plan.qty,
       avgEntry: plan.execPrice,
+      entryFee: plan.fee,
       entryExecIdx: i,
       entryDecision: decision
         ? {
@@ -170,9 +172,14 @@ export async function runBacktest(input: BacktestInput): Promise<BacktestResult>
     if (!sim.pos) return;
     const c = candles[i];
     const plan = planSell({ qty: sim.pos.qty, price: c.o, feeRate, slippageRate });
-    const costBasis = sim.pos.qty * sim.pos.avgEntry;
-    const pnl = plan.netProceeds - costBasis;
-    const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+    const accounting = calculateRoundTripPnl({
+      qty: sim.pos.qty,
+      entryPrice: sim.pos.avgEntry,
+      entryFee: sim.pos.entryFee,
+      exitNetProceeds: plan.netProceeds,
+    });
+    const pnl = accounting.netPnl;
+    const pnlPct = accounting.pnlPct;
     cash += plan.netProceeds;
     totalFees += plan.fee;
     const ex = excursion(candles, sim.pos.entryExecIdx, i + 1, sim.pos.avgEntry, "LONG");
@@ -326,9 +333,14 @@ export async function runBacktest(input: BacktestInput): Promise<BacktestResult>
     const lastIdx = candles.length - 1;
     const c = candles[lastIdx];
     const plan = planSell({ qty: sim.pos.qty, price: c.c, feeRate, slippageRate });
-    const costBasis = sim.pos.qty * sim.pos.avgEntry;
-    const pnl = plan.netProceeds - costBasis;
-    const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+    const accounting = calculateRoundTripPnl({
+      qty: sim.pos.qty,
+      entryPrice: sim.pos.avgEntry,
+      entryFee: sim.pos.entryFee,
+      exitNetProceeds: plan.netProceeds,
+    });
+    const pnl = accounting.netPnl;
+    const pnlPct = accounting.pnlPct;
     cash += plan.netProceeds;
     totalFees += plan.fee;
     trades.push({

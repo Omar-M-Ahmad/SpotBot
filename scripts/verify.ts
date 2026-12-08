@@ -5,7 +5,7 @@
  * ملاحظة: اختبارات بيانات السوق تحتاج اتصالاً بـ Binance.
  */
 
-import { planBuy, planSell, rMultiple, excursion } from "../src/lib/trading/orderMath";
+import { planBuy, planSell, rMultiple, excursion, calculateRoundTripPnl } from "../src/lib/trading/orderMath";
 import { ema, rsi, atr, adx, efficiencyRatio } from "../src/lib/indicators";
 import { detectRegime } from "../src/lib/trading/regime";
 import { initialOlrState, olrPredict, olrUpdate, sigmoid } from "../src/lib/trading/learning/onlineLR";
@@ -77,6 +77,25 @@ console.log("\n=== 1) صحة الرياضيات المالية: الرسوم د�
   const sell = planSell({ qty: 0.2, price: 50000, feeRate: 0.001, slippageRate: 0.0005 });
   check("البيع: صافي العائد = الاسمي - الرسوم", Math.abs(sell.netProceeds - (sell.notional - sell.fee)) < 1e-9,
     `notional=${sell.notional.toFixed(2)} fee=${sell.fee.toFixed(2)}`);
+
+  const roundTrip = calculateRoundTripPnl({
+    qty: 0.2,
+    entryPrice: 50000,
+    entryFee: 10,
+    exitNetProceeds: 10080,
+  });
+  check("PnL يشمل رسوم الدخول والخروج", Math.abs(roundTrip.netPnl - 70) < 1e-9,
+    `entry=10000 + entryFee=10, exitNet=10080 → pnl=${roundTrip.netPnl.toFixed(2)}`);
+  check("نسبة الربح تستخدم تكلفة الدخول الكاملة", Math.abs(roundTrip.pnlPct - (70 / 10010) * 100) < 1e-9,
+    `pnlPct=${roundTrip.pnlPct.toFixed(6)}%`);
+
+  let invalidRejected = true;
+  for (const p of [
+    planBuy({ cash: 1000, orderUsd: 500, price: 100, feeRate: -0.01, slippageRate: 0.001 }),
+    planBuy({ cash: 1000, orderUsd: 500, price: 100, feeRate: 0.001, slippageRate: 1 }),
+    planSell({ qty: 1, price: 100, feeRate: Number.NaN, slippageRate: 0.001 }),
+  ]) if (p.ok) invalidRejected = false;
+  check("رفض معدلات الرسوم والانزلاق غير الصالحة", invalidRejected, "negative fee / slippage >= 100% / NaN rejected");
 }
 
 console.log("\n=== 2) المؤشرات الفنية (قيم مرجعية معروفة) ===");
