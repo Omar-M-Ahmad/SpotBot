@@ -7,6 +7,7 @@ import {
   createAdminSessionToken,
   rateLimit,
   verifyAdminToken,
+  logAudit,
 } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +21,11 @@ export async function POST(req: NextRequest) {
       { error: "إعداد ADMIN_TOKEN غير مكتمل؛ يجب أن يكون سراً عشوائياً بطول 32 بايت على الأقل" },
       { status: 503 },
     );
+  }
+
+  const contentLength = Number(req.headers.get("content-length") ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > 2_000) {
+    return NextResponse.json({ error: "حجم طلب تسجيل الدخول غير صالح" }, { status: 413 });
   }
 
   const limit = rateLimit(`admin_login:${clientIp(req)}`, 5, 15 * 60_000);
@@ -52,9 +58,11 @@ export async function POST(req: NextRequest) {
   }
   const parsed = loginSchema.safeParse(body);
   if (!parsed.success || !verifyAdminToken(parsed.data?.token)) {
+    await logAudit("auth", "admin_login_failed");
     return NextResponse.json({ error: "رمز الإدارة غير صحيح" }, { status: 401 });
   }
 
+  await logAudit("auth", "admin_login_success");
   const response = NextResponse.json({ ok: true });
   response.cookies.set({
     name: ADMIN_SESSION_COOKIE,
