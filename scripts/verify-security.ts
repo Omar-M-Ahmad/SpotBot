@@ -1,0 +1,113 @@
+import { guardMutation } from "../src/lib/security/guard";
+
+let passed = 0;
+let failed = 0;
+
+function check(name: string, ok: boolean, detail: string): void {
+  if (ok) {
+    passed++;
+    console.log(`  PASS — ${name} (${detail})`);
+  } else {
+    failed++;
+    console.error(`  FAIL — ${name} (${detail})`);
+  }
+}
+
+function request(headers: Record<string, string> = {}): Request {
+  return new Request("https://spotbot.test/api/bot/start", {
+    method: "POST",
+    headers,
+  });
+}
+
+const previousNodeEnv = process.env.NODE_ENV;
+const previousAdminToken = process.env.ADMIN_TOKEN;
+
+try {
+  process.env.NODE_ENV = "production";
+  delete process.env.ADMIN_TOKEN;
+
+  console.log("\n=== Security baseline: mutation authentication ===");
+
+  const missingConfiguration = await guardMutation(
+    request({ origin: "https://spotbot.test" }),
+    "security:missing-admin-config",
+  );
+  check(
+    "Production fails closed when ADMIN_TOKEN is not configured",
+    missingConfiguration?.status === 503,
+    `status=${missingConfiguration?.status ?? "allowed"}`,
+  );
+
+  process.env.ADMIN_TOKEN = "spotbot-security-test-secret";
+
+  const noToken = await guardMutation(
+    request({ origin: "https://spotbot.test" }),
+    "security:missing-token",
+  );
+  check(
+    "Mutation without an admin credential is rejected",
+    noToken?.status === 401,
+    `status=${noToken?.status ?? "allowed"}`,
+  );
+
+  const wrongToken = await guardMutation(
+    request({ origin: "https://spotbot.test", "x-admin-token": "wrong-secret" }),
+    "security:wrong-token",
+  );
+  check(
+    "Mutation with an incorrect admin credential is rejected",
+    wrongToken?.status === 401,
+    `status=${wrongToken?.status ?? "allowed"}`,
+  );
+
+  const validToken = await guardMutation(
+    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    "security:valid-token",
+  );
+  check(
+    "Mutation with a valid admin credential is accepted",
+    validToken === null,
+    `status=${validToken?.status ?? "allowed"}`,
+  );
+
+  const crossSite = await guardMutation(
+    request({
+      origin: "https://attacker.invalid",
+      "sec-fetch-site": "cross-site",
+      "x-admin-token": "spotbot-security-test-secret",
+    }),
+    "security:cross-site",
+  );
+  check(
+    "Cross-site mutation is rejected even with a valid credential",
+    crossSite?.status === 403,
+    `status=${crossSite?.status ?? "allowed"}`,
+  );
+
+  const rateLimitKey = `security:rate-limit:${Date.now()}`;
+  const first = await guardMutation(
+    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    rateLimitKey,
+    { maxRequests: 1, windowMs: 60_000 },
+  );
+  const second = await guardMutation(
+    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    rateLimitKey,
+    { maxRequests: 1, windowMs: 60_000 },
+  );
+  check(
+    "Mutation rate limit rejects requests beyond the configured threshold",
+    first === null && second?.status === 429,
+    `first=${first?.status ?? "allowed"}, second=${second?.status ?? "allowed"}`,
+  );
+} finally {
+  if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = previousNodeEnv;
+
+  if (previousAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+  else process.env.ADMIN_TOKEN = previousAdminToken;
+}
+
+console.log(`\n===== Security checks: ${passed} passed / ${failed} failed =====`);
+process.exitCode = failed > 0 ? 1 : 0;
