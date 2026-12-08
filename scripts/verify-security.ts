@@ -78,11 +78,21 @@ try {
     `status=${validToken?.status ?? "allowed"}`,
   );
 
+  const cookieToken = await guardMutation(
+    request({ origin: "https://spotbot.test", cookie: `spotbot_admin=${TEST_ADMIN_TOKEN}` }),
+    "security:cookie-token",
+  );
+  check(
+    "HttpOnly admin session cookie authenticates browser mutations",
+    cookieToken === null,
+    `status=${cookieToken?.status ?? "allowed"}`,
+  );
+
   const crossSite = await guardMutation(
     request({
       origin: "https://attacker.invalid",
       "sec-fetch-site": "cross-site",
-      "x-admin-token": "spotbot-security-test-secret",
+      "x-admin-token": TEST_ADMIN_TOKEN,
     }),
     "security:cross-site",
   );
@@ -94,12 +104,12 @@ try {
 
   const rateLimitKey = `security:rate-limit:${Date.now()}`;
   const first = await guardMutation(
-    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    request({ origin: "https://spotbot.test", "x-admin-token": TEST_ADMIN_TOKEN }),
     rateLimitKey,
     { maxRequests: 1, windowMs: 60_000 },
   );
   const second = await guardMutation(
-    request({ origin: "https://spotbot.test", "x-admin-token": "spotbot-security-test-secret" }),
+    request({ origin: "https://spotbot.test", "x-admin-token": TEST_ADMIN_TOKEN }),
     rateLimitKey,
     { maxRequests: 1, windowMs: 60_000 },
   );
