@@ -220,6 +220,67 @@ console.log("\n=== 8) حساب R-multiple و MFE/MAE ===");
   check("MAE ضمن النطاق المنطقي", ex.maePct <= 5, "ضمن الحد");
 }
 
+if (process.env.DATABASE_URL) {
+  console.log("\\n=== 9) ذرية تنفيذ الصفقات وتزامن قاعدة البيانات ===");
+  const { db } = await import("../src/lib/db");
+  const botId = `verify_atomic_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    await db.botConfig.create({
+      data: { id: botId, status: "RUNNING", balanceQuote: 10_000 },
+    });
+    const attempts = await Promise.allSettled([0, 1].map(() =>
+      db.$transaction(async (tx) => {
+        const claim = await tx.botConfig.updateMany({
+          where: { id: botId, status: "RUNNING", positionQty: 0, balanceQuote: 10_000 },
+          data: { balanceQuote: 8_999, positionQty: 10, avgEntry: 100, totalFees: 1 },
+        });
+        if (claim.count !== 1) return false;
+        await tx.trade.create({
+          data: {
+            botId, symbol: "TESTUSDT", side: "BUY", price: 100, qty: 10,
+            quoteAmount: 1_000, fee: 1, reason: "atomicity verification", equityAfter: 9_999,
+          },
+        });
+        return true;
+      }),
+    ));
+    const winners = attempts.filter((result) => result.status === "fulfilled" && result.value).length;
+    const [state, tradeCount] = await Promise.all([
+      db.botConfig.findUnique({ where: { id: botId } }),
+      db.trade.count({ where: { botId, side: "BUY" } }),
+    ]);
+    check("عمليتان متزامنتان تنتجان شراءً واحداً فقط",
+      winners === 1 && tradeCount === 1 && state?.positionQty === 10 && state.balanceQuote === 8_999,
+      `committed=${winners}, buyRows=${tradeCount}, rejected=${attempts.filter((x) => x.status === "rejected").length}`);
+
+    let rollbackObserved = false;
+    try {
+      await db.$transaction(async (tx) => {
+        await tx.botConfig.update({ where: { id: botId }, data: { balanceQuote: 8_000 } });
+        await tx.trade.create({
+          data: {
+            botId: "missing_verification_parent", symbol: "TESTUSDT", side: "BUY",
+            price: 100, qty: 1, quoteAmount: 100, fee: 0, reason: "must rollback", equityAfter: 100,
+          },
+        });
+      });
+    } catch {
+      rollbackObserved = true;
+    }
+    const afterRollback = await db.botConfig.findUnique({ where: { id: botId } });
+    check("فشل إنشاء سجل الصفقة يتراجع عن تحديث الرصيد",
+      rollbackObserved && afterRollback?.balanceQuote === 8_999,
+      `rollback=${rollbackObserved}, balance=${afterRollback?.balanceQuote}`);
+  } catch (err) {
+    check("اختبارات ذرية قاعدة البيانات", false, String(err).slice(0, 160));
+  } finally {
+    await db.botConfig.deleteMany({ where: { id: botId } });
+    await db.$disconnect();
+  }
+} else {
+  console.log("\\n=== 9) اختبارات قاعدة البيانات: تم تخطيها لعدم ضبط DATABASE_URL ===");
+}
+
 if (process.argv.includes("--integration")) {
   console.log("\n=== 9) بيانات حقيقية: الاختبار الرجعي v2 بدون تحيز مستقبلي (يتطلب Binance) ===");
   try {
