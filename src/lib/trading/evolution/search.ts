@@ -40,7 +40,7 @@ export function runGenomeSearch(candles: Candle[], options: GenomeSearchOptions)
       profitFactor: metrics.profitFactor == null
         ? (metrics.wins > 0 && metrics.losses === 0 ? 5 : 0)
         : Math.min(metrics.profitFactor, 5),
-      trades: Math.min(metrics.trades, 30),
+      trades: metrics.trades,
       exposurePct: metrics.exposurePct,
     };
     scoreCache.set(genome.id, objectives);
