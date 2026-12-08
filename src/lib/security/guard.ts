@@ -31,6 +31,8 @@ export const walkForwardSchema = z.object({
   folds: z.number().int().min(2).max(5).optional(),
   initialCapital: z.number().finite().min(100).max(10_000_000).optional(),
   quoteOrderUsd: z.number().finite().min(10).max(1_000_000).optional(),
+  feeRate: z.number().finite().min(0).max(0.02).optional(),
+  slippageRate: z.number().finite().min(0).max(0.02).optional(),
 });
 
 export const botConfigSchema = z.object({

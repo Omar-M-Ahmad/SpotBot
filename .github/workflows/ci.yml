@@ -48,5 +48,7 @@ jobs:
         run: pnpm test:db
       - name: Security regression tests
         run: pnpm test:security
+      - name: Research and walk-forward regression tests
+        run: pnpm test:research
       - name: Production build
         run: pnpm build
