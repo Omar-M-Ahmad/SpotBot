@@ -46,5 +46,7 @@ jobs:
         run: pnpm test
       - name: Database transaction and concurrency tests
         run: pnpm test:db
+      - name: Security regression tests
+        run: pnpm test:security
       - name: Production build
         run: pnpm build
