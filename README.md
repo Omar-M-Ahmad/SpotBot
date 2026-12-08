@@ -78,6 +78,7 @@ pnpm test
 pnpm test:db
 pnpm test:security
 pnpm test:research
+pnpm test:risk
 ```
 
 تشمل الحزمة اختبارات الرياضيات والرسوم والانزلاق والمؤشرات والتعلم التكيفي والذاكرة الأمنية، ومعاملات قاعدة البيانات والتزامن، ومحاسبة Walk-Forward واختبارات عدم تسرب المستقبل. اختبار تكامل Binance اختياري ويُشغّل منفصلاً عبر `pnpm test:integration`.
