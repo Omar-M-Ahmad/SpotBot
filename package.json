@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "bun run scripts/verify.ts --offline",
     "test:integration": "bun run scripts/verify.ts --integration",
-    "test:db": "node scripts/verify-db.mjs"
+    "test:db": "node scripts/verify-db.mjs",
+    "test:security": "bun run scripts/verify-security.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

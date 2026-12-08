@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { Landing } from "@/components/spotbot/landing/Landing";
 import { DashboardShell } from "@/components/spotbot/dashboard/DashboardShell";
 import { useNavStore } from "@/lib/store";
+import { AdminGate } from "@/components/spotbot/auth/AdminGate";
 
 export default function Page() {
   const view = useNavStore((s) => s.view);
@@ -16,5 +17,5 @@ export default function Page() {
     return () => window.removeEventListener("hashchange", onHash);
   }, [syncFromHash]);
 
-  return view === "dashboard" ? <DashboardShell /> : <Landing />;
+  return <AdminGate>{view === "dashboard" ? <DashboardShell /> : <Landing />}</AdminGate>;
 }
