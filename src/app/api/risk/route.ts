@@ -4,12 +4,14 @@ import { getBotState } from "@/lib/botEngine";
 import { assessRisk, isKillSwitchOn, setKillSwitch, RISK_LIMITS, anyCriticalFlag } from "@/lib/trading/risk";
 import type { RiskFlags } from "@/lib/trading/risk";
 import type { BotTickResult } from "@/lib/types";
-import { guardMutation, killSwitchSchema, safeJson, logAudit } from "@/lib/security/guard";
+import { guardMutation, guardRead, killSwitchSchema, safeJson, logAudit } from "@/lib/security/guard";
 import { isInterval } from "@/lib/market";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const denied = await guardRead(req, "risk_status");
+  if (denied) return denied;
   try {
     const cfg = await db.botConfig.findUnique({ where: { id: "main" } });
     const interval = cfg && isInterval(cfg.interval) ? cfg.interval : "1h";
