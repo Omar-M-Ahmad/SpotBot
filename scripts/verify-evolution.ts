@@ -10,6 +10,7 @@ import {
 import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
+import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
 
 let passed = 0;
 let failed = 0;
@@ -135,6 +136,12 @@ check(
   baselineBacktest.executionModel === "closed-candle signal, next-candle open fill",
   baselineBacktest.executionModel,
 );
+const oosOnly = evaluateGenomeOnCandles(candidate, candles, { evaluationStartIndex: 190 });
+check(
+  "OOS evaluation excludes all pre-test portfolio trades",
+  oosOnly.trades.every((trade) => trade.entryTime >= candles[190].t && trade.exitTime >= candles[190].t),
+  `OOS trades=${oosOnly.trades.length}, start=${candles[190].t}`,
+);
 
 const fitness = (genome: (typeof first)[number]): number =>
   evaluateGenomeOnCandles(genome, candles).fitness;
@@ -206,6 +213,33 @@ check(
     integratedSearch.evolution.population.length === 16 &&
     Number.isFinite(integratedSearch.bestBacktest.fitness),
   `best=${integratedSearch.bestBacktest.genomeId}, fitness=${integratedSearch.bestBacktest.fitness.toFixed(3)}`,
+);
+
+const wf = runGenomeWalkForwardOnCandles(candles, {
+  folds: 2,
+  initialTrainFraction: 0.5,
+  populationSize: 8,
+  generations: 1,
+  seed: 909,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+check(
+  "Genetic walk-forward selects only on the past and evaluates later folds",
+  wf.folds.length === 2 && wf.folds.every((fold) =>
+    fold.trainTo < fold.testFrom &&
+    fold.testFrom <= fold.testTo &&
+    Number.isFinite(fold.trainFitness) &&
+    Number.isFinite(fold.oos.returnPct)
+  ),
+  `folds=${wf.folds.length}, OOS trades=${wf.aggregate.totalOosTrades}`,
+);
+check(
+  "Walk-forward aggregate reconciles fold counts and worst-case metrics",
+  wf.aggregate.folds === 2 &&
+    wf.aggregate.positiveFolds <= 2 &&
+    wf.aggregate.worstFoldReturnPct === Math.min(...wf.folds.map((fold) => fold.oos.returnPct)) &&
+    wf.aggregate.worstFoldDrawdownPct === Math.max(...wf.folds.map((fold) => fold.oos.maxDrawdownPct)),
+  `positive folds=${wf.aggregate.positiveFolds}/2`,
 );
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);

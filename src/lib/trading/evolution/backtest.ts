@@ -7,6 +7,8 @@ export interface GenomeBacktestConfig {
   quoteOrderUsd?: number;
   feeRate?: number;
   slippageRate?: number;
+  /** Score only candles from this index onward; earlier candles are indicator warm-up only. */
+  evaluationStartIndex?: number;
 }
 
 export interface GenomeTrade {
@@ -33,6 +35,7 @@ export interface GenomeBacktestMetrics {
   profitFactor: number | null;
   totalFees: number;
   exposurePct: number;
+  benchmarkPct: number;
 }
 
 export interface GenomeBacktestResult {
@@ -118,8 +121,14 @@ export function evaluateGenomeOnCandles(
     position = null;
   };
 
+  const evaluationStartIndex = Math.max(
+    1,
+    Math.min(candles.length - 1, Math.floor(config.evaluationStartIndex ?? 1)),
+  );
+
   // Signal at candle i-1 is filled at candle i open: no same-candle or future fill.
-  for (let i = 1; i < candles.length; i++) {
+  // Earlier candles are indicator warm-up only and do not affect OOS portfolio accounting.
+  for (let i = evaluationStartIndex; i < candles.length; i++) {
     const candle = candles[i];
     const action = signals[i - 1];
 
@@ -211,7 +220,10 @@ export function evaluateGenomeOnCandles(
     winRatePct: tradeCount > 0 ? (wins / tradeCount) * 100 : 0,
     profitFactor,
     totalFees,
-    exposurePct: (exposureCandles / Math.max(1, candles.length - 1)) * 100,
+    exposurePct: (exposureCandles / Math.max(1, candles.length - evaluationStartIndex)) * 100,
+    benchmarkPct: candles[evaluationStartIndex].o > 0
+      ? ((candles[candles.length - 1].c / candles[evaluationStartIndex].o) - 1) * 100
+      : 0,
   };
 
   // Preliminary scalar ranking only. Robust multi-objective selection belongs to phase 3.
