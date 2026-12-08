@@ -254,3 +254,11 @@ check(
   ),
   `folds=${wf.folds.length} include objective vectors`,
 );
+
+check(
+  "Walk-forward compares every OOS fold with its buy-and-hold benchmark",
+  Number.isFinite(wf.aggregate.benchmarkMeanReturnPct) &&
+    Number.isFinite(wf.aggregate.benchmarkCombinedReturnPct) &&
+    wf.aggregate.benchmarkOutperformanceFolds === wf.folds.filter((fold) => fold.oos.returnPct > fold.oos.benchmarkPct).length,
+  `strategy beat benchmark in ${wf.aggregate.benchmarkOutperformanceFolds}/${wf.aggregate.folds} folds`,
+);

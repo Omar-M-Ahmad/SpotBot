@@ -42,6 +42,9 @@ export interface GenomeWalkForwardResult {
     worstFoldReturnPct: number;
     worstFoldDrawdownPct: number;
     totalOosTrades: number;
+    benchmarkMeanReturnPct: number;
+    benchmarkCombinedReturnPct: number;
+    benchmarkOutperformanceFolds: number;
   };
   candlesUsed: number;
 }
@@ -122,6 +125,8 @@ export function runGenomeWalkForwardOnCandles(
   const drawdowns = foldsResults.map((fold) => fold.oos.maxDrawdownPct);
   const positiveFolds = returns.filter((value) => value > 0).length;
   const combined = foldsResults.reduce((equity, fold) => equity * (1 + fold.oos.returnPct / 100), 1) - 1;
+  const benchmarkReturns = foldsResults.map((fold) => fold.oos.benchmarkPct);
+  const benchmarkCombined = benchmarkReturns.reduce((equity, value) => equity * (1 + value / 100), 1) - 1;
 
   return {
     folds: foldsResults,
@@ -135,6 +140,9 @@ export function runGenomeWalkForwardOnCandles(
       worstFoldReturnPct: Math.min(...returns),
       worstFoldDrawdownPct: Math.max(...drawdowns),
       totalOosTrades: foldsResults.reduce((sum, fold) => sum + fold.oos.trades, 0),
+      benchmarkMeanReturnPct: benchmarkReturns.reduce((sum, value) => sum + value, 0) / folds,
+      benchmarkCombinedReturnPct: benchmarkCombined * 100,
+      benchmarkOutperformanceFolds: foldsResults.filter((fold) => fold.oos.returnPct > fold.oos.benchmarkPct).length,
     },
     candlesUsed: candles.length,
   };

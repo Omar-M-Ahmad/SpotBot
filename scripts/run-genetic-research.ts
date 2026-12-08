@@ -103,6 +103,8 @@ async function main(): Promise<void> {
   console.log(`Mean OOS return: ${result.aggregate.oosMeanReturnPct.toFixed(3)}%`);
   console.log(`Worst OOS return: ${result.aggregate.worstFoldReturnPct.toFixed(3)}%`);
   console.log(`Positive folds: ${result.aggregate.positiveFolds}/${folds}`);
+  console.log(`Benchmark mean return: ${result.aggregate.benchmarkMeanReturnPct.toFixed(3)}%`);
+  console.log(`Strategy beat benchmark: ${result.aggregate.benchmarkOutperformanceFolds}/${folds} folds`);
   console.log(`Report: ${output}`);
 }
 
