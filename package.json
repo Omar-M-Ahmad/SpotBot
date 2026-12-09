@@ -19,6 +19,7 @@
     "test:research": "bun run scripts/verify-research.ts",
     "test:sniper": "bun run scripts/verify-sniper.ts",
     "research:sniper": "bun run scripts/run-sniper-backtest.ts",
+    "research:sniper:walk-forward": "bun run scripts/run-sniper-walk-forward.ts",
     "test:risk": "bun run scripts/verify-risk.ts",
     "test:evolution": "bun run scripts/verify-evolution.ts",
     "data:download": "bun run scripts/download-binance-klines.ts",
