@@ -16,7 +16,7 @@ export type FeatureKey =
   | "volatility"
   | "range_position"
   | "utc_hour" | "weekday_utc" | "month_utc"
-  | "london_session" | "new_york_session" | "london_ny_overlap";
+  | "sydney_session" | "asia_session" | "london_session" | "new_york_session" | "london_ny_overlap";
 
 export type CompareOperator = "lt" | "lte" | "gt" | "gte";
 
