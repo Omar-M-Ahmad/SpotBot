@@ -366,22 +366,37 @@ export function evaluateRule(rule: RuleNode, resolve: FeatureResolver): boolean 
   return evaluateRule(rule.left, resolve) || evaluateRule(rule.right, resolve);
 }
 
+const temporalSeriesCache = new WeakMap<Candle[], Map<FeatureKey, (number | null)[]>>();
+
+function buildTemporalFeatureSeries(candles: Candle[], feature: FeatureKey): (number | null)[] {
+  let cached = temporalSeriesCache.get(candles);
+  if (!cached) {
+    const intervalMs = inferCandleIntervalMs(candles.map((c) => c.t));
+    const series = new Map<FeatureKey, (number | null)[]>(
+      TIME_FEATURES.map((key) => [key, [] as (number | null)[]]),
+    );
+    for (const candle of candles) {
+      const decisionTime = candle.t + intervalMs;
+      const date = new Date(decisionTime);
+      const session = getMarketSession(decisionTime);
+      series.get("utc_hour")!.push(date.getUTCHours() + date.getUTCMinutes() / 60);
+      series.get("weekday_utc")!.push(date.getUTCDay());
+      series.get("month_utc")!.push(date.getUTCMonth() + 1);
+      series.get("london_session")!.push(session.london ? 1 : 0);
+      series.get("new_york_session")!.push(session.newYork ? 1 : 0);
+      series.get("london_ny_overlap")!.push(session.overlap ? 1 : 0);
+    }
+    cached = series;
+    temporalSeriesCache.set(candles, cached);
+  }
+  const result = cached.get(feature);
+  if (!result) throw new RangeError("unknown temporal feature");
+  return result;
+}
+
 function buildFeatureSeries(candles: Candle[], feature: FeatureKey, period: number): (number | null)[] {
   const closes = candles.map((c) => c.c);
-  if(TIME_FEATURES.includes(feature)){
-    const intervalMs=inferCandleIntervalMs(candles.map(c=>c.t));
-    return candles.map(c=>{const decisionTime=c.t+intervalMs,date=new Date(decisionTime),session=getMarketSession(decisionTime);
-      switch(feature){
-        case "utc_hour":return date.getUTCHours()+date.getUTCMinutes()/60;
-        case "weekday_utc":return date.getUTCDay();
-        case "month_utc":return date.getUTCMonth()+1;
-        case "london_session":return session.london?1:0;
-        case "new_york_session":return session.newYork?1:0;
-        case "london_ny_overlap":return session.overlap?1:0;
-        default:return null;
-      }
-    });
-  }
+  if (TIME_FEATURES.includes(feature)) return buildTemporalFeatureSeries(candles, feature);
   if (feature === "close_vs_sma" || feature === "close_vs_ema") {
     const averages = feature === "close_vs_sma" ? sma(closes, period) : ema(closes, period);
     return closes.map((close, i) => {
