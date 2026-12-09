@@ -75,6 +75,7 @@ check("Spot-only backtest emits valid long fills",permissive.trades.every(t=>t.q
 const reconciledPnl=permissive.trades.reduce((sum,t)=>sum+t.netPnl,0);
 check("Execution costs reconcile to net equity",permissive.totalFees>0&&permissive.trades.length>0&&Math.abs(reconciledPnl-(permissive.finalEquity-permissive.initialCapital))<1e-6,`fees=${permissive.totalFees.toFixed(4)}, pnlDelta=${(permissive.finalEquity-permissive.initialCapital).toFixed(4)}, tradePnl=${reconciledPnl.toFixed(4)}`);
 check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Number.isFinite(permissive.maxDrawdownPct)&&permissive.maxDrawdownPct>=0,"return and drawdown finite");
+check("Session and regime breakdowns reconcile",permissive.sessionBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length&&permissive.regimeBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length,"all closed trades classified exactly once");
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
 const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,useSessionFilter:true});
