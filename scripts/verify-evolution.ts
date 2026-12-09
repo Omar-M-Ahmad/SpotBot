@@ -382,6 +382,8 @@ check("Session allowlists distinguish London from New York",isSessionAllowed(lon
 const news=parseNewsEventsCsv("timestamp_utc,impact,event\n2026-01-05T13:30:00Z,high,US CPI\n2026-01-07T15:00:00Z,low,Minor release");
 check("News calendar parser retains UTC timestamps and impact",news.length===2&&news[0].impact==="high"&&news[1].impact==="low","two parsed events");
 check("High-impact event blackout intersects the correct hourly candle",isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"),Date.parse("2026-01-05T14:00:00Z"),news)&&!isNewsBlackout(Date.parse("2026-01-05T14:00:00Z"),Date.parse("2026-01-05T15:00:00Z"),news),"30-minute pre/post window");
+const electionNews=parseNewsEventsCsv("timestamp_utc,impact,event,before_minutes,after_minutes\n2026-11-03T00:00:00Z,high,US election,1440,2880");
+check("Event-specific blackout windows can cover multi-day election uncertainty",isNewsBlackout(Date.parse("2026-11-02T12:00:00Z"),Date.parse("2026-11-02T13:00:00Z"),electionNews),"24h before / 48h after election window");
 const temporalGenome=createGenome({kind:"predicate",feature:"london_ny_overlap",period:5,operator:"gte",threshold:0},{kind:"predicate",feature:"london_ny_overlap",period:5,operator:"lt",threshold:0});
 const temporalSignals=computeGenomeSignals(temporalGenome,candles);
 check("Genetic DSL evaluates session predicates",temporalSignals.buyCount>0&&temporalSignals.sellCount===0,`buy signals=${temporalSignals.buyCount}`);
