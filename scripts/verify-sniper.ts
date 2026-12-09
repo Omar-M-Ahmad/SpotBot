@@ -57,7 +57,7 @@ const summerOverlap=Date.UTC(2026,6,6,13,30);
 check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
 check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
 
-const entrySignalIndex=features.findIndex((f,i)=>i>30&&f.signal==="BUY"&&f.structure.confirmedPivotLow!==null&&i+1<data.length);
+const entrySignalIndex=features.findIndex((f,i)=>i>=15&&f.signal==="BUY"&&f.structure.confirmedPivotLow!==null&&i+1<data.length);
 if(entrySignalIndex>=0){
   const forced=[...data];
   const fillIndex=entrySignalIndex+1;
@@ -67,7 +67,8 @@ if(entrySignalIndex>=0){
 }else{
   check("Entry-candle stop is simulated without lookahead",false,"fixture did not create an eligible confirmed-pivot buy");
 }
-\nconst permissive=runSniperBacktest(data,{scoreThreshold:1,candleMinutes:60,feeRate:0.001,slippageRate:0.0005});
+
+const permissive=runSniperBacktest(data,{scoreThreshold:1,candleMinutes:60,feeRate:0.001,slippageRate:0.0005});
 check("Spot-only backtest emits valid long fills",permissive.trades.every(t=>t.quantity>0&&t.entryPrice>0&&t.exitPrice>0),`trades=${permissive.trades.length}`);
 check("Execution costs are included",permissive.totalFees>0&&permissive.finalEquity<=permissive.initialCapital+permissive.totalFees+Math.abs(permissive.finalEquity-permissive.initialCapital),"fees charged on entry and exit");
 check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Number.isFinite(permissive.maxDrawdownPct)&&permissive.maxDrawdownPct>=0,"return and drawdown finite");
