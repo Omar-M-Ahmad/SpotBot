@@ -70,7 +70,8 @@ if(entrySignalIndex>=0){
 
 const permissive=runSniperBacktest(data,{scoreThreshold:1,candleMinutes:60,feeRate:0.001,slippageRate:0.0005});
 check("Spot-only backtest emits valid long fills",permissive.trades.every(t=>t.quantity>0&&t.entryPrice>0&&t.exitPrice>0),`trades=${permissive.trades.length}`);
-check("Execution costs are included",permissive.totalFees>0&&permissive.finalEquity<=permissive.initialCapital+permissive.totalFees+Math.abs(permissive.finalEquity-permissive.initialCapital),"fees charged on entry and exit");
+const reconciledPnl=permissive.trades.reduce((sum,t)=>sum+t.netPnl,0);
+check("Execution costs reconcile to net equity",permissive.totalFees>0&&permissive.trades.length>0&&Math.abs(reconciledPnl-(permissive.finalEquity-permissive.initialCapital))<1e-6,`fees=${permissive.totalFees.toFixed(4)}, pnlDelta=${(permissive.finalEquity-permissive.initialCapital).toFixed(4)}, tradePnl=${reconciledPnl.toFixed(4)}`);
 check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Number.isFinite(permissive.maxDrawdownPct)&&permissive.maxDrawdownPct>=0,"return and drawdown finite");
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
