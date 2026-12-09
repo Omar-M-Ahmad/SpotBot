@@ -20,7 +20,10 @@
     "test:risk": "bun run scripts/verify-risk.ts",
     "test:evolution": "bun run scripts/verify-evolution.ts",
     "data:download": "bun run scripts/download-binance-klines.ts",
-    "research:evolution": "bun run scripts/run-genetic-research.ts"
+    "research:evolution": "bun run scripts/run-genetic-research.ts",
+    "data:forward": "bun run scripts/collect-forward-klines.ts",
+    "test:execution-guard": "bun run scripts/verify-execution-guard.ts",
+    "test:order-math": "bun run scripts/verify-order-math.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

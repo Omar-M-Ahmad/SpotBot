@@ -11,7 +11,7 @@ export const RISK_LIMITS = {
   maxDailyLossPct: 5,
   maxDrawdownPct: 20,
   staleCandleMultiplier: 3,
-  maxSinglePositionPct: 100,
+  maxSinglePositionPct: 25,
 } as const;
 
 export interface RiskFlags {
@@ -32,7 +32,8 @@ export interface RiskContextInput {
   balanceQuote: number;
   positionQty: number;
   equity: number;
-  realizedPnlToday: number;
+  dailyPnlToday: number;
+  dailyStartEquity: number;
   peakEquity: number;
 }
 
@@ -87,7 +88,8 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
   requireFinite("الرصيد النقدي", input.balanceQuote, (n) => n >= 0);
   requireFinite("كمية المركز", input.positionQty, (n) => n >= 0);
   requireFinite("قيمة المحفظة", input.equity, (n) => n >= 0);
-  requireFinite("الربح/الخسارة المحققة اليوم", input.realizedPnlToday, () => true);
+  requireFinite("صافي ربح/خسارة اليوم", input.dailyPnlToday, () => true);
+  requireFinite("قيمة المحفظة عند بداية اليوم", input.dailyStartEquity, n => n>0);
   requireFinite("قمة قيمة المحفظة", input.peakEquity, (n) => n >= 0);
   requireFinite("وقت آخر شمعة مغلقة", input.lastClosedCandleTime, (n) => n >= 0);
   requireFinite("وقت الخادم", now, (n) => n >= 0);
@@ -117,15 +119,9 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
   }
 
   // 4) الخسارة اليومية القصوى — لا نحسبها إذا كان رأس المال غير صالح.
-  if (Number.isFinite(input.initialCapital) && input.initialCapital > 0 &&
-      Number.isFinite(input.realizedPnlToday)) {
-    const dailyLossLimit = input.initialCapital * (RISK_LIMITS.maxDailyLossPct / 100);
-    if (input.realizedPnlToday <= -dailyLossLimit) {
-      flags.dailyLossBreached = true;
-      detailsAr.push(
-        `خسارة اليوم ${input.realizedPnlToday.toFixed(2)}$ تجاوزت الحد (${RISK_LIMITS.maxDailyLossPct}% من رأس المال)`,
-      );
-    }
+  if(Number.isFinite(input.dailyStartEquity)&&input.dailyStartEquity>0&&Number.isFinite(input.dailyPnlToday)){
+    const dailyLossLimit=input.dailyStartEquity*(RISK_LIMITS.maxDailyLossPct/100);
+    if(input.dailyPnlToday<=-dailyLossLimit){flags.dailyLossBreached=true;detailsAr.push(`صافي خسارة اليوم ${input.dailyPnlToday.toFixed(2)}$ تجاوز الحد (${RISK_LIMITS.maxDailyLossPct}% من قيمة المحفظة عند بداية اليوم)`);}
   }
 
   // 5) احتساب التراجع حتى عند وصول equity إلى صفر (تراجع 100%).

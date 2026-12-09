@@ -1,8 +1,10 @@
 import {
   computeGenomeSignals,
   crossoverGenomes,
+  countGenomePredicates,
   evolveStrategies,
   generateInitialPopulation,
+  createGenome,
   mutateGenome,
   validateRule,
   type RuleNode,
@@ -11,6 +13,8 @@ import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
 import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
+import { getMarketSession, isNewsBlackout, isSessionAllowed, parseNewsEventsCsv } from "../src/lib/trading/evolution/marketContext";
+import { blockBootstrapMeanConfidenceInterval, calculateDeflatedSharpeRatio, calculatePboCscv } from "../src/lib/trading/evolution/statistics";
 
 let passed = 0;
 let failed = 0;
@@ -303,6 +307,107 @@ check(
     multiA.evolution.best.genome.id === multiB.evolution.best.genome.id,
   `best=${multiA.evolution.best.genome.id}`,
 );
+
+
+const statisticalReturns = [
+  [0.04, 0.03, -0.01, -0.02, 0.02, 0.01],
+  [0.01, 0.02, 0.03, 0.01, 0.02, 0.03],
+  [-0.02, -0.01, 0.02, 0.04, -0.01, 0.03],
+  [0.03, 0.01, 0.01, 0.02, 0.01, 0.02],
+];
+const pboA = calculatePboCscv(statisticalReturns);
+const pboB = calculatePboCscv(statisticalReturns);
+check(
+  "CSCV enumerates unique complementary splits and returns bounded PBO",
+  pboA.splits === 10 && pboA.pbo >= 0 && pboA.pbo <= 1 &&
+    pboA.logits.length === pboA.splits,
+  `splits=${pboA.splits}, PBO=${pboA.pbo.toFixed(3)}`,
+);
+check(
+  "PBO calculation is deterministic",
+  JSON.stringify(pboA) === JSON.stringify(pboB),
+  "same frozen return matrix gives identical ranks and logits",
+);
+let invalidPboRejected = false;
+try { calculatePboCscv([[1, 2, 3], [1, 2, 3]]); } catch { invalidPboRejected = true; }
+check("PBO rejects invalid odd or undersized slice matrices", invalidPboRejected, "invalid CSCV matrix rejected");
+
+const stableReturns = Array.from({ length: 500 }, (_, i) => 0.000005 + Math.sin(i * 0.37) * 0.0002);
+const dsrOne = calculateDeflatedSharpeRatio(stableReturns, 1);
+const dsrMany = calculateDeflatedSharpeRatio(stableReturns, 100);
+check(
+  "Deflated Sharpe is bounded and penalizes multiple trials",
+  dsrOne.deflatedSharpeRatio > dsrMany.deflatedSharpeRatio &&
+    dsrMany.deflatedSharpeRatio >= 0 && dsrMany.deflatedSharpeRatio <= 1 &&
+    dsrMany.expectedMaxSharpe >= dsrOne.expectedMaxSharpe,
+  `DSR one trial=${dsrOne.deflatedSharpeRatio.toFixed(4)}, 100 trials=${dsrMany.deflatedSharpeRatio.toFixed(4)}`,
+);
+let invalidDsrRejected = false;
+try { calculateDeflatedSharpeRatio([0.1, Number.NaN, 0.2], 5); } catch { invalidDsrRejected = true; }
+check("DSR rejects non-finite or insufficient observations", invalidDsrRejected, "invalid return sample rejected");
+
+const bootstrapA = blockBootstrapMeanConfidenceInterval(stableReturns, { blockLength: 8, replications: 200, seed: 44 });
+const bootstrapB = blockBootstrapMeanConfidenceInterval(stableReturns, { blockLength: 8, replications: 200, seed: 44 });
+check(
+  "Moving-block bootstrap confidence interval is deterministic and ordered",
+  bootstrapA.lower95 <= bootstrapA.upper95 &&
+    JSON.stringify(bootstrapA) === JSON.stringify(bootstrapB),
+  `95% CI=[${bootstrapA.lower95.toFixed(6)}, ${bootstrapA.upper95.toFixed(6)}]`,
+);
+check(
+  "Genome complexity counts atomic predicates",
+  countGenomePredicates(first[0]) >= 2 && Number.isInteger(countGenomePredicates(first[0])),
+  `predicates=${countGenomePredicates(first[0])}`,
+);
+
+const patienceBaseline = evaluateGenomeOnCandles(first[0], candles, {
+  initialCapital: 5_000, quoteOrderUsd: 1_000,
+});
+const patientBacktest = evaluateGenomeOnCandles(first[0], candles, {
+  initialCapital: 5_000, quoteOrderUsd: 1_000, minHoldCandles: 4, cooldownCandles: 3,
+});
+check(
+  "Patient execution enforces minimum holding time and cooldown without changing return-series length",
+  patientBacktest.trades.length <= patienceBaseline.trades.length &&
+    patientBacktest.trades.every((trade) => trade.exitTime - trade.entryTime >= 4 * 3_600_000) &&
+    patientBacktest.periodReturnsPct.length === candles.length - 1,
+  `baseline trades=${patienceBaseline.trades.length}, patient trades=${patientBacktest.trades.length}`,
+);
+
+
+const winter=getMarketSession(Date.parse("2026-01-05T14:30:00Z")),summer=getMarketSession(Date.parse("2026-07-06T13:30:00Z"));
+check("London/New York overlap is DST-aware",winter.overlap&&summer.overlap&&winter.londonHour===14.5&&winter.newYorkHour===9.5&&summer.londonHour===14.5&&summer.newYorkHour===9.5,"winter and summer overlap");
+const sydneyOnly = Date.parse("2026-01-05T20:30:00Z");
+const asiaOnly = Date.parse("2026-01-05T08:00:00Z");
+check("Sydney session is detected in its local weekday window", getMarketSession(sydneyOnly).sydney, "Sydney local morning");
+check("Tokyo/Asia session is detected independently", getMarketSession(asiaOnly).asia, "Tokyo local morning");
+check("Session allowlists support Sydney and Asia independently", isSessionAllowed(sydneyOnly, ["sydney"]) && !isSessionAllowed(sydneyOnly, ["asia"]) && isSessionAllowed(asiaOnly, ["asia"]), "Sydney and Tokyo filters");
+const sydneyJanuary = getMarketSession(Date.parse("2026-01-05T00:00:00Z"));
+const sydneyJuly = getMarketSession(Date.parse("2026-07-06T00:00:00Z"));
+check("Sydney session follows Australian daylight-saving transitions", sydneyJanuary.sydneyHour === 11 && sydneyJuly.sydneyHour === 10, "UTC-to-Sydney seasonal offset");
+const londonOnly=Date.parse("2026-01-05T08:30:00Z");
+check("Session allowlists distinguish London from New York",isSessionAllowed(londonOnly,["london"])&&!isSessionAllowed(londonOnly,["new_york"]),"London open, New York closed");
+const news=parseNewsEventsCsv("timestamp_utc,impact,event\n2026-01-05T13:30:00Z,high,US CPI\n2026-01-07T15:00:00Z,low,Minor release");
+let invalidEventRejected = false;
+try {
+  isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"), Date.parse("2026-01-05T14:00:00Z"), [
+    { timestamp: Number.NaN, impact: "high", event: "Broken event" },
+  ]);
+} catch {
+  invalidEventRejected = true;
+}
+check("Malformed scheduled news fails closed instead of silently disabling the filter", invalidEventRejected, "invalid event rejected");
+check("News calendar parser retains UTC timestamps and impact",news.length===2&&news[0].impact==="high"&&news[1].impact==="low","two parsed events");
+check("High-impact event blackout intersects the correct hourly candle",isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"),Date.parse("2026-01-05T14:00:00Z"),news)&&!isNewsBlackout(Date.parse("2026-01-05T14:00:00Z"),Date.parse("2026-01-05T15:00:00Z"),news),"30-minute pre/post window");
+const electionNews=parseNewsEventsCsv("timestamp_utc,impact,event,before_minutes,after_minutes\n2026-11-03T00:00:00Z,high,US election,1440,2880");
+check("Event-specific blackout windows can cover multi-day election uncertainty",isNewsBlackout(Date.parse("2026-11-02T12:00:00Z"),Date.parse("2026-11-02T13:00:00Z"),electionNews),"24h before / 48h after election window");
+const temporalGenome=createGenome({kind:"predicate",feature:"london_ny_overlap",period:5,operator:"gte",threshold:0},{kind:"predicate",feature:"london_ny_overlap",period:5,operator:"lt",threshold:0});
+const temporalSignals=computeGenomeSignals(temporalGenome,candles);
+check("Genetic DSL evaluates session predicates",temporalSignals.buyCount>0&&temporalSignals.sellCount===0,`buy signals=${temporalSignals.buyCount}`);
+const capBacktest=evaluateGenomeOnCandles(temporalGenome,candles,{initialCapital:5000,quoteOrderUsd:1000,maxSinglePositionPct:5});
+check("Backtest rejects orders above the live-equivalent exposure cap",capBacktest.metrics.trades===0,`trades=${capBacktest.metrics.trades}`);
+const noSession=evaluateGenomeOnCandles(temporalGenome,candles,{initialCapital:5000,quoteOrderUsd:1000,allowedSessions:[]});
+check("Session allowlist blocks entries but preserves returns",noSession.metrics.trades===0&&noSession.periodReturnsPct.length===candles.length-1,`trades=${noSession.metrics.trades}`);
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
 process.exitCode = failed > 0 ? 1 : 0;

@@ -1,6 +1,7 @@
 import { computeGenomeSignals, type StrategyGenome } from "./genome";
 import { calculateRoundTripPnl, planBuy, planSell } from "../orderMath";
 import type { Candle } from "../../types";
+import { inferCandleIntervalMs, isNewsBlackout, isSessionAllowed, type MarketSession, type ScheduledNewsEvent } from "./marketContext";
 
 export interface GenomeBacktestConfig {
   initialCapital?: number;
@@ -9,6 +10,15 @@ export interface GenomeBacktestConfig {
   slippageRate?: number;
   /** Score only candles from this index onward; earlier candles are indicator warm-up only. */
   evaluationStartIndex?: number;
+  /** Require this many complete candles in a position before a signal may exit it. */
+  minHoldCandles?: number;
+  /** Block new entries for this many candles after a completed exit. */
+  cooldownCandles?: number;
+  maxSinglePositionPct?: number;
+  allowedSessions?: MarketSession[];
+  newsEvents?: ScheduledNewsEvent[];
+  newsBlackoutBeforeMinutes?: number;
+  newsBlackoutAfterMinutes?: number;
 }
 
 export interface GenomeTrade {
@@ -42,6 +52,8 @@ export interface GenomeBacktestResult {
   genomeId: string;
   metrics: GenomeBacktestMetrics;
   trades: GenomeTrade[];
+  /** Close-to-close portfolio returns in percent, one value per evaluated candle. */
+  periodReturnsPct: number[];
   fitness: number;
   executionModel: "closed-candle signal, next-candle open fill";
 }
@@ -51,6 +63,7 @@ interface Position {
   entryPrice: number;
   entryFee: number;
   entryTime: number;
+  entryIndex: number;
 }
 
 export function evaluateGenomeOnCandles(
@@ -62,15 +75,26 @@ export function evaluateGenomeOnCandles(
   const quoteOrderUsd = config.quoteOrderUsd ?? 2_000;
   const feeRate = config.feeRate ?? 0.001;
   const slippageRate = config.slippageRate ?? 0.0005;
+  const minHoldCandles = config.minHoldCandles ?? 0;
+  const cooldownCandles = config.cooldownCandles ?? 0;
+  const maxSinglePositionPct=config.maxSinglePositionPct??25;
+  const newsBlackoutBeforeMinutes=config.newsBlackoutBeforeMinutes??30;
+  const newsBlackoutAfterMinutes=config.newsBlackoutAfterMinutes??30;
 
   if (![initialCapital, quoteOrderUsd, feeRate, slippageRate].every(Number.isFinite) ||
       initialCapital <= 0 || quoteOrderUsd <= 0 ||
-      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1) {
+      feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1 ||
+      !Number.isInteger(minHoldCandles) || minHoldCandles < 0 || minHoldCandles > 10_000 ||
+      !Number.isInteger(cooldownCandles) || cooldownCandles < 0 || cooldownCandles > 10_000 ||
+      !Number.isFinite(maxSinglePositionPct)||maxSinglePositionPct<=0||maxSinglePositionPct>100||
+      !Number.isFinite(newsBlackoutBeforeMinutes)||newsBlackoutBeforeMinutes<0||newsBlackoutBeforeMinutes>1440||
+      !Number.isFinite(newsBlackoutAfterMinutes)||newsBlackoutAfterMinutes<0||newsBlackoutAfterMinutes>1440) {
     throw new RangeError("invalid genome backtest capital, order size, fee or slippage");
   }
   if (candles.length < 30) throw new RangeError("at least 30 closed candles are required");
 
   const { signals } = computeGenomeSignals(genome, candles);
+  const candleIntervalMs=inferCandleIntervalMs(candles.map(c=>c.t));
   let cash = initialCapital;
   let position: Position | null = null;
   let peakEquity = initialCapital;
@@ -82,6 +106,10 @@ export function evaluateGenomeOnCandles(
   let grossWin = 0;
   let grossLoss = 0;
   const trades: GenomeTrade[] = [];
+  const periodReturnsPct: number[] = [];
+  let previousEquity = initialCapital;
+  let lastPeriodStartEquity = initialCapital;
+  let nextAllowedEntryIndex = 1;
 
   const closePosition = (candle: Candle): void => {
     if (!position) return;
@@ -130,29 +158,14 @@ export function evaluateGenomeOnCandles(
   // Earlier candles are indicator warm-up only and do not affect OOS portfolio accounting.
   for (let i = evaluationStartIndex; i < candles.length; i++) {
     const candle = candles[i];
+    lastPeriodStartEquity = previousEquity;
     const action = signals[i - 1];
 
-    if (action === "BUY" && !position) {
-      const buy = planBuy({
-        cash,
-        orderUsd: quoteOrderUsd,
-        price: candle.o,
-        feeRate,
-        slippageRate,
-      });
-      if (buy.ok) {
-        cash -= buy.totalDebit;
-        totalFees += buy.fee;
-        position = {
-          qty: buy.qty,
-          entryPrice: buy.execPrice,
-          entryFee: buy.fee,
-          entryTime: candle.t,
-        };
-      }
-    } else if (action === "SELL" && position) {
-      closePosition(candle);
-    }
+    if(action==="BUY"&&!position&&i>=nextAllowedEntryIndex&&i+minHoldCandles<candles.length){
+      const entryAllowed=isSessionAllowed(candle.t,config.allowedSessions)&&!isNewsBlackout(candle.t,candle.t+candleIntervalMs,config.newsEvents??[],newsBlackoutBeforeMinutes,newsBlackoutAfterMinutes);
+      const exposureBudget=cash*(maxSinglePositionPct/100),exposureAllowed=quoteOrderUsd<=Math.min(cash,exposureBudget)+1e-9;
+      if(entryAllowed&&exposureAllowed){const buy=planBuy({cash,orderUsd:quoteOrderUsd,price:candle.o,feeRate,slippageRate});if(buy.ok){cash-=buy.totalDebit;totalFees+=buy.fee;position={qty:buy.qty,entryPrice:buy.execPrice,entryFee:buy.fee,entryTime:candle.t,entryIndex:i};}}
+    }else if(action==="SELL"&&position&&i-position.entryIndex>=minHoldCandles){closePosition(candle);if(!position)nextAllowedEntryIndex=i+cooldownCandles+1;}
 
     const equity = cash + (position ? position.qty * candle.c : 0);
     if (equity > peakEquity) peakEquity = equity;
@@ -160,6 +173,8 @@ export function evaluateGenomeOnCandles(
       maxDrawdownPct = Math.max(maxDrawdownPct, ((peakEquity - equity) / peakEquity) * 100);
     }
     if (position) exposureCandles++;
+    periodReturnsPct.push(previousEquity > 0 ? ((equity / previousEquity) - 1) * 100 : 0);
+    previousEquity = equity;
   }
 
   // Mark any open position to the final close and include its exit fee.
@@ -203,6 +218,9 @@ export function evaluateGenomeOnCandles(
   }
 
   const finalEquity = cash;
+  if (periodReturnsPct.length > 0 && lastPeriodStartEquity > 0) {
+    periodReturnsPct[periodReturnsPct.length - 1] = ((finalEquity / lastPeriodStartEquity) - 1) * 100;
+  }
   if (peakEquity > 0) {
     maxDrawdownPct = Math.max(maxDrawdownPct, ((peakEquity - finalEquity) / peakEquity) * 100);
   }
@@ -237,6 +255,7 @@ export function evaluateGenomeOnCandles(
     genomeId: genome.id,
     metrics,
     trades,
+    periodReturnsPct,
     fitness,
     executionModel: "closed-candle signal, next-candle open fill",
   };

@@ -67,15 +67,28 @@ export function planBuy(args: {
   const qty = notional / execPrice;
   const fee = notional * feeRate;
   const totalDebit = notional + fee;
-  // ضمان صارم (حماية من أخطاء الفاصلة العائمة):
+
+  // Finite inputs do not guarantee finite derived values (e.g. price near MAX_VALUE).
+  if (![execPrice, qty, fee, totalDebit].every(Number.isFinite) ||
+      execPrice <= 0 || qty <= 0 || fee < 0 || totalDebit <= 0) {
+    return { qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: "نتائج حساب أمر الشراء خارج النطاق العددي" };
+  }
+
+  // Strict floating-point safety while preserving the requested order budget.
   if (totalDebit > cash + 1e-9) {
-    const safeNotional = (cash / (1 + feeRate)) * 0.999;
+    const safeNotional = (budget / (1 + feeRate)) * 0.999;
     const safeQty = safeNotional / execPrice;
+    const safeFee = safeNotional * feeRate;
+    const safeDebit = safeNotional + safeFee;
+    if (![safeNotional, safeQty, safeFee, safeDebit].every(Number.isFinite) ||
+        safeNotional < minNotional || safeQty <= 0 || safeDebit > budget) {
+      return { qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: "تعذر إنشاء أمر شراء ضمن حدود الرصيد" };
+    }
     return {
       qty: safeQty,
       notional: safeNotional,
-      fee: safeNotional * feeRate,
-      totalDebit: safeNotional * (1 + feeRate),
+      fee: safeFee,
+      totalDebit: safeDebit,
       execPrice,
       ok: true,
     };
@@ -103,7 +116,12 @@ export function planSell(args: {
   const execPrice = price * (1 - slippageRate);
   const notional = qty * execPrice;
   const fee = notional * feeRate;
-  return { notional, fee, netProceeds: notional - fee, execPrice, ok: true };
+  const netProceeds = notional - fee;
+  if (![execPrice, notional, fee, netProceeds].every(Number.isFinite) ||
+      execPrice <= 0 || notional <= 0 || fee < 0 || netProceeds < 0) {
+    return { notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "نتائج حساب أمر البيع خارج النطاق العددي" };
+  }
+  return { notional, fee, netProceeds, execPrice, ok: true };
 }
 
 /**

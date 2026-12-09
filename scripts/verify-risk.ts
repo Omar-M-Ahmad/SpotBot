@@ -24,8 +24,9 @@ const base: RiskContextInput = {
   balanceQuote: 8_000,
   positionQty: 0.02,
   equity: 10_000,
-  realizedPnlToday: 0,
-  peakEquity: 10_000,
+  dailyPnlToday:0,
+  dailyStartEquity:10_000,
+  peakEquity:10_000,
 };
 
 const original = Object.getOwnPropertyDescriptor(db.systemState, "findUnique");
@@ -58,8 +59,14 @@ try {
   const invalidCapital = await assessRisk({ ...base, initialCapital: 0 });
   check("Zero initial capital blocks trading", invalidCapital.balanceInvalid, "initialCapital=0");
 
-  const invalidDailyPnl = await assessRisk({ ...base, realizedPnlToday: Number.NaN });
-  check("Non-finite daily PnL blocks trading", invalidDailyPnl.balanceInvalid, "realizedPnlToday=NaN");
+  const invalidDailyPnl=await assessRisk({...base,dailyPnlToday:Number.NaN});
+  check("Non-finite daily PnL blocks trading",invalidDailyPnl.balanceInvalid,"dailyPnlToday=NaN");
+  const floatingLoss=await assessRisk({...base,dailyPnlToday:-501});
+  check("Daily loss limit includes mark-to-market losses",floatingLoss.dailyLossBreached,"daily equity loss=-5.01%");
+  const dailyLimit=await assessRisk({...base,dailyPnlToday:-500});
+  check("Daily loss threshold is inclusive at 5% of day-start equity",dailyLimit.dailyLossBreached,"daily equity loss=-5.00%");
+  const invalidBaseline=await assessRisk({...base,dailyStartEquity:0});
+  check("Invalid day-start equity blocks trading",invalidBaseline.balanceInvalid,"dailyStartEquity=0");
 
   const futureCandle = await assessRisk({ ...base, lastClosedCandleTime: now + 120_000 });
   check("Future candle timestamp blocks trading", futureCandle.staleData, "timestamp is 2 minutes ahead");

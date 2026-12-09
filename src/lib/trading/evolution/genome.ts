@@ -1,5 +1,6 @@
 import { ema, rsi, sma } from "../../indicators";
 import type { Candle, Signal } from "../../types";
+import { getMarketSession, inferCandleIntervalMs } from "./marketContext";
 
 /**
  * Safe, deterministic genetic-programming substrate for Spot strategy research.
@@ -13,7 +14,9 @@ export type FeatureKey =
   | "rsi"
   | "momentum"
   | "volatility"
-  | "range_position";
+  | "range_position"
+  | "utc_hour" | "weekday_utc" | "month_utc"
+  | "sydney_session" | "asia_session" | "london_session" | "new_york_session" | "london_ny_overlap";
 
 export type CompareOperator = "lt" | "lte" | "gt" | "gte";
 
@@ -80,8 +83,9 @@ const FEATURES: FeatureKey[] = [
   "rsi",
   "momentum",
   "volatility",
-  "range_position",
+  "range_position", "utc_hour", "weekday_utc", "month_utc", "sydney_session", "asia_session", "london_session", "new_york_session", "london_ny_overlap",
 ];
+const TIME_FEATURES: FeatureKey[] = ["utc_hour","weekday_utc","month_utc","sydney_session","asia_session","london_session","new_york_session","london_ny_overlap"];
 const OPERATORS: CompareOperator[] = ["lt", "lte", "gt", "gte"];
 const MAX_RULE_DEPTH = 4;
 const MIN_PERIOD = 5;
@@ -199,20 +203,27 @@ function thresholdBounds(feature: FeatureKey): [number, number] | null {
     case "volatility":
       return [0, 20];
     case "range_position":
-      return [0, 1];
+    case "sydney_session":
+    case "asia_session":
+    case "london_session":
+    case "new_york_session":
+    case "london_ny_overlap": return [0, 1];
+    case "utc_hour": return [0, 24];
+    case "weekday_utc": return [0, 6];
+    case "month_utc": return [1, 12];
     default:
       return null;
   }
 }
 
 function randomPredicate(rng: SeededRandom): PredicateNode {
-  const feature = rng.pick(FEATURES);
+  const feature = rng.next()<0.25 ? rng.pick(TIME_FEATURES) : rng.pick(FEATURES.filter(x=>!TIME_FEATURES.includes(x)));
   const bounds = thresholdBounds(feature) as [number, number];
   const threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
   return {
     kind: "predicate",
     feature,
-    period: rng.int(MIN_PERIOD, MAX_PERIOD),
+    period: TIME_FEATURES.includes(feature) ? MIN_PERIOD : rng.int(MIN_PERIOD, MAX_PERIOD),
     operator: rng.pick(OPERATORS),
     threshold,
   };
@@ -297,12 +308,18 @@ function mutateRule(rule: RuleNode, rng: SeededRandom): RuleNode {
   if (field === 0) {
     const alternatives = FEATURES.filter((feature) => feature !== next.feature);
     next.feature = rng.pick(alternatives);
+    next.period = TIME_FEATURES.includes(next.feature) ? MIN_PERIOD : rng.int(MIN_PERIOD, MAX_PERIOD);
     const bounds = thresholdBounds(next.feature) as [number, number];
     next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
   } else if (field === 1) {
     next.operator = rng.pick(OPERATORS.filter((operator) => operator !== next.operator));
   } else if (field === 2) {
-    next.period = rng.int(MIN_PERIOD, MAX_PERIOD);
+    if (TIME_FEATURES.includes(next.feature)) {
+      const bounds = thresholdBounds(next.feature) as [number, number];
+      next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
+    } else {
+      next.period = rng.int(MIN_PERIOD, MAX_PERIOD);
+    }
   } else {
     const bounds = thresholdBounds(next.feature) as [number, number];
     next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
@@ -351,8 +368,39 @@ export function evaluateRule(rule: RuleNode, resolve: FeatureResolver): boolean 
   return evaluateRule(rule.left, resolve) || evaluateRule(rule.right, resolve);
 }
 
+const temporalSeriesCache = new WeakMap<Candle[], Map<FeatureKey, (number | null)[]>>();
+
+function buildTemporalFeatureSeries(candles: Candle[], feature: FeatureKey): (number | null)[] {
+  let cached = temporalSeriesCache.get(candles);
+  if (!cached) {
+    const intervalMs = inferCandleIntervalMs(candles.map((c) => c.t));
+    const series = new Map<FeatureKey, (number | null)[]>(
+      TIME_FEATURES.map((key) => [key, [] as (number | null)[]]),
+    );
+    for (const candle of candles) {
+      const decisionTime = candle.t + intervalMs;
+      const date = new Date(decisionTime);
+      const session = getMarketSession(decisionTime);
+      series.get("utc_hour")!.push(date.getUTCHours() + date.getUTCMinutes() / 60);
+      series.get("weekday_utc")!.push(date.getUTCDay());
+      series.get("month_utc")!.push(date.getUTCMonth() + 1);
+      series.get("sydney_session")!.push(session.sydney ? 1 : 0);
+      series.get("asia_session")!.push(session.asia ? 1 : 0);
+      series.get("london_session")!.push(session.london ? 1 : 0);
+      series.get("new_york_session")!.push(session.newYork ? 1 : 0);
+      series.get("london_ny_overlap")!.push(session.overlap ? 1 : 0);
+    }
+    cached = series;
+    temporalSeriesCache.set(candles, cached);
+  }
+  const result = cached.get(feature);
+  if (!result) throw new RangeError("unknown temporal feature");
+  return result;
+}
+
 function buildFeatureSeries(candles: Candle[], feature: FeatureKey, period: number): (number | null)[] {
   const closes = candles.map((c) => c.c);
+  if (TIME_FEATURES.includes(feature)) return buildTemporalFeatureSeries(candles, feature);
   if (feature === "close_vs_sma" || feature === "close_vs_ema") {
     const averages = feature === "close_vs_sma" ? sma(closes, period) : ema(closes, period);
     return closes.map((close, i) => {
@@ -540,4 +588,15 @@ export function evolveStrategies(
   }
 
   return { best: scored[0], population: scored, history };
+}
+
+
+/** Number of atomic predicates in both entry and exit rules. */
+export function countGenomePredicates(genome: StrategyGenome): number {
+  const count = (node: RuleNode): number => {
+    if (node.kind === "predicate") return 1;
+    if (node.kind === "not") return count(node.child);
+    return count(node.left) + count(node.right);
+  };
+  return count(genome.buyRule) + count(genome.sellRule);
 }

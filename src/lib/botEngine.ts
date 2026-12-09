@@ -12,6 +12,7 @@ import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./mar
 import { defaultParams, getStrategy } from "./strategies";
 import { planBuy, planSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
 import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
+import { evaluateSpotBuyGuard, isKillSwitchActive } from "./trading/executionGuard";
 import { createPrismaLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
 import { logAudit } from "./security/guard";
@@ -70,15 +71,16 @@ async function rollingWinRate(botId: string): Promise<number> {
   return wins / sells.length;
 }
 
-/** خسارة اليوم المحققة (من بداية يوم UTC) */
-async function realizedPnlToday(botId: string): Promise<number> {
-  const startOfDay = new Date();
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const agg = await db.trade.aggregate({
-    where: { botId, side: "SELL", createdAt: { gte: startOfDay } },
-    _sum: { pnl: true },
-  });
-  return agg._sum.pnl ?? 0;
+/** Persist one UTC-day equity reference; a concurrent tick never overwrites it. */
+async function getDailyEquityBaseline(botId:string,currentEquity:number,startedAt:Date|null):Promise<number>{
+ const start=new Date();start.setUTCHours(0,0,0,0);const id=`daily_equity_baseline:${botId}:${start.toISOString().slice(0,10)}`;
+ const old=await db.systemState.findUnique({where:{id}});
+ if(old){const n=Number(old.value);if(!Number.isFinite(n)||n<=0)throw Error("Invalid persisted daily equity baseline");return n;}
+ let baseline=currentEquity;
+ if(!startedAt||startedAt.getTime()<start.getTime()){const snap=await db.equitySnapshot.findFirst({where:{botId,createdAt:{lt:start}},orderBy:{createdAt:"desc"},select:{equity:true}});if(snap&&Number.isFinite(snap.equity)&&snap.equity>0)baseline=snap.equity;}
+ if(!Number.isFinite(baseline)||baseline<=0)throw Error("Cannot establish daily equity baseline");
+ try{await db.systemState.create({data:{id,value:String(baseline)}});return baseline;}
+ catch{const raced=await db.systemState.findUnique({where:{id}});const n=Number(raced?.value);if(!Number.isFinite(n)||n<=0)throw Error("Could not persist daily equity baseline");return n;}
 }
 
 /** أقصى equity تاريخي من اللقطات */
@@ -95,14 +97,37 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
   const storedParams = safeParseParams(cfg.paramsJson);
   const params = { ...defaultParams(strategy), ...storedParams };
 
-  let price = cfg.avgEntry > 0 ? cfg.avgEntry : 10_000;
+  // Never fabricate a market price. Prefer a live price, then the latest
+  // persisted market snapshot, then entry price for an open position; otherwise 0.
+  let price = cfg.avgEntry > 0 ? cfg.avgEntry : 0;
   let changePercent24h = 0;
   let readout: BotState["readout"] = [];
   let lastSignal: Signal | null = null;
+
   try {
-    const [livePrice, tickers] = await Promise.all([getPrice(cfg.symbol), getTickers([cfg.symbol])]);
-    price = livePrice;
+    price = await getPrice(cfg.symbol);
+  } catch {
+    const snapshot = await db.equitySnapshot.findFirst({
+      where: { botId: cfg.id },
+      orderBy: { createdAt: "desc" },
+      select: { price: true },
+    }).catch(() => null);
+    if (snapshot && Number.isFinite(snapshot.price) && snapshot.price > 0) {
+      price = snapshot.price;
+    }
+    actions.push("تعذر تحديث سعر السوق؛ تُعرض آخر قيمة محفوظة إن توفرت، ولم يُستخدم سعر افتراضي");
+  }
+
+  // Price, ticker statistics and candles are independent sources. A ticker
+  // outage must not discard a successfully fetched live price.
+  try {
+    const tickers = await getTickers([cfg.symbol]);
     changePercent24h = tickers[0]?.changePercent ?? 0;
+  } catch {
+    // Keep the last known 24h change as neutral when ticker statistics fail.
+  }
+
+  try {
     const klines = await getKlines(cfg.symbol, interval, 160);
     const closed = klines.slice(0, -1);
     if (closed.length >= 30) {
@@ -111,7 +136,7 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
       lastSignal = res.lastSignal;
     }
   } catch {
-    // في حال تعذر جلب السعر اللحظي نستمر بآخر قيمة معروفة
+    // Missing indicator data must not overwrite an independently valid price.
   }
 
   const positionValue = cfg.positionQty * price;
@@ -199,6 +224,19 @@ async function executeBuy(
 ) {
   const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
   if (!cfg || cfg.positionQty > 0) return null;
+  const equityNow = cfg.balanceQuote + cfg.positionQty * livePrice;
+  const exposureGate = evaluateSpotBuyGuard({
+    cash: cfg.balanceQuote,
+    equity: equityNow,
+    requestedQuote: cfg.quoteOrderUsd,
+    feeRate: cfg.feeRate,
+    positionQty: cfg.positionQty,
+    positionValue: cfg.positionQty * livePrice,
+  });
+  if (!exposureGate.allowed) {
+    await logAudit("risk", "buy_exposure_rejected", exposureGate.reason ?? "Spot buy rejected by exposure guard");
+    return null;
+  }
   // الرياضيات المصححة: الرسوم تُدفع من داخل الميزانية — totalDebit ≤ cash مضمون رياضياً
   const plan = planBuy({
     cash: cfg.balanceQuote,
@@ -212,6 +250,8 @@ async function executeBuy(
   // تحديث الرصيد والمركز وسجل الصفقة داخل معاملة واحدة، مع CAS لمنع الشراء المكرر
   // عبر أكثر من عملية Node.js أو أكثر من نسخة خادم.
   const committed = await db.$transaction(async (tx) => {
+    // Re-read the emergency stop inside the atomic portfolio mutation.
+    if (await isKillSwitchActive(tx)) return false;
     const claimed = await tx.botConfig.updateMany({
       where: {
         id: cfgId,
@@ -326,6 +366,8 @@ async function executeSell(
 
   // إغلاق المركز وتسجيل البيع وتحديث المحفظة كوحدة ذرية؛ CAS يمنع إغلاق المركز مرتين.
   const committed = await db.$transaction(async (tx) => {
+    // Re-read the emergency stop inside the atomic portfolio mutation.
+    if (await isKillSwitchActive(tx)) return false;
     const claimed = await tx.botConfig.updateMany({
       where: {
         id: cfgId,
@@ -513,6 +555,7 @@ export async function botTick(): Promise<BotTickResult> {
           return toState(BOT_ID, actions);
         }
         const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
+        const dayStartEquity=await getDailyEquityBaseline(cfg.id,equityNow,cfg.startedAt);
         const risk = await assessRisk({
           botId: cfg.id,
           interval,
@@ -521,7 +564,8 @@ export async function botTick(): Promise<BotTickResult> {
           balanceQuote: cfg.balanceQuote,
           positionQty: cfg.positionQty,
           equity: equityNow,
-          realizedPnlToday: await realizedPnlToday(cfg.id),
+          dailyPnlToday:equityNow-dayStartEquity,
+          dailyStartEquity:dayStartEquity,
           peakEquity: await peakEquity(cfg.id, equityNow),
         });
         if (anyCriticalFlag(risk)) {
