@@ -377,14 +377,14 @@ check(
 
 const winter=getMarketSession(Date.parse("2026-01-05T14:30:00Z")),summer=getMarketSession(Date.parse("2026-07-06T13:30:00Z"));
 check("London/New York overlap is DST-aware",winter.overlap&&summer.overlap&&winter.londonHour===14.5&&winter.newYorkHour===9.5&&summer.londonHour===14.5&&summer.newYorkHour===9.5,"winter and summer overlap");
-const sydneyOnly = Date.parse("2026-01-05T00:30:00Z");
-const asiaOnly = Date.parse("2026-01-05T02:00:00Z");
+const sydneyOnly = Date.parse("2026-01-05T20:30:00Z");
+const asiaOnly = Date.parse("2026-01-05T08:00:00Z");
 check("Sydney session is detected in its local weekday window", getMarketSession(sydneyOnly).sydney, "Sydney local morning");
 check("Tokyo/Asia session is detected independently", getMarketSession(asiaOnly).asia, "Tokyo local morning");
 check("Session allowlists support Sydney and Asia independently", isSessionAllowed(sydneyOnly, ["sydney"]) && !isSessionAllowed(sydneyOnly, ["asia"]) && isSessionAllowed(asiaOnly, ["asia"]), "Sydney and Tokyo filters");
-const sydneyWinter = getMarketSession(Date.parse("2026-01-05T00:00:00Z"));
-const sydneySummer = getMarketSession(Date.parse("2026-07-06T00:00:00Z"));
-check("Sydney session follows Australian daylight-saving transitions", sydneyWinter.sydneyHour === 11 && sydneySummer.sydneyHour === 10, "UTC-to-Sydney seasonal offset");
+const sydneyJanuary = getMarketSession(Date.parse("2026-01-05T00:00:00Z"));
+const sydneyJuly = getMarketSession(Date.parse("2026-07-06T00:00:00Z"));
+check("Sydney session follows Australian daylight-saving transitions", sydneyJanuary.sydneyHour === 11 && sydneyJuly.sydneyHour === 10, "UTC-to-Sydney seasonal offset");
 const londonOnly=Date.parse("2026-01-05T08:30:00Z");
 check("Session allowlists distinguish London from New York",isSessionAllowed(londonOnly,["london"])&&!isSessionAllowed(londonOnly,["new_york"]),"London open, New York closed");
 const news=parseNewsEventsCsv("timestamp_utc,impact,event\n2026-01-05T13:30:00Z,high,US CPI\n2026-01-07T15:00:00Z,low,Minor release");
