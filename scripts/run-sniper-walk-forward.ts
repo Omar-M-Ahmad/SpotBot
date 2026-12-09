@@ -15,6 +15,9 @@ const output = resolve(args.output ?? "reports/sniper-walk-forward.json");
 const symbol = (args.symbol ?? "BTCUSDT").toUpperCase();
 const interval = args.interval ?? "15m";
 const candleMinutes = interval === "5m" ? 5 : interval === "15m" ? 15 : interval === "30m" ? 30 : NaN;
+const validSessions = ["sydney", "asia", "london", "new_york", "overlap", "off"] as const;
+const allowedSessions = args.sessions ? args.sessions.split(",").map((x) => x.trim()) : [];
+if (allowedSessions.some((x) => !validSessions.includes(x as typeof validSessions[number]))) throw new Error("Invalid --sessions allowlist");
 if (!Number.isFinite(candleMinutes)) throw new Error("Walk-forward supports 5m, 15m, or 30m data");
 
 const lines = (await readFile(input, "utf8")).trim().split(/\r?\n/);
@@ -54,6 +57,7 @@ for (let testStart = addMonths(firstMonth, 15), fold = 1; addMonths(testStart, 3
     candleMinutes,
     evaluationStartIndex: startIndex,
     evaluationEndIndex: endIndex,
+    allowedSessions: allowedSessions as import("../src/lib/research/sniper/engine").SessionName[],
   });
   folds.push({
     fold,
@@ -87,6 +91,8 @@ const report = {
   dataTo: new Date(lastTimestamp).toISOString(),
   method: "Rolling walk-forward diagnostic: 12-month historical training window + 3-month validation/embargo + 3-month untouched OOS test; advance 3 months per fold.",
   parameterPolicy: "DEFAULT_SNIPER_CONFIG fixed across all folds; no optimization or parameter selection on any fold.",
+  allowedSessions: allowedSessions.length ? allowedSessions : "ALL",
+  sessionFilterSemantics: "Restricts new entries only; open positions remain managed outside allowed sessions.",
   warmupPolicy: "Features use all candles strictly before each OOS start; equity simulation and metrics begin at the OOS start and end at the OOS boundary.",
   initialCapitalPerFold: 10000,
   folds,
