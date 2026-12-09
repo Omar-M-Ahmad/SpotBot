@@ -4,6 +4,7 @@ import {
   countGenomePredicates,
   evolveStrategies,
   generateInitialPopulation,
+  createGenome,
   mutateGenome,
   validateRule,
   type RuleNode,
@@ -12,6 +13,7 @@ import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
 import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
+import { getMarketSession, isNewsBlackout, isSessionAllowed, parseNewsEventsCsv } from "../src/lib/trading/evolution/marketContext";
 import { blockBootstrapMeanConfidenceInterval, calculateDeflatedSharpeRatio, calculatePboCscv } from "../src/lib/trading/evolution/statistics";
 
 let passed = 0;
@@ -371,6 +373,22 @@ check(
     patientBacktest.periodReturnsPct.length === candles.length - 1,
   `baseline trades=${patienceBaseline.trades.length}, patient trades=${patientBacktest.trades.length}`,
 );
+
+
+const winter=getMarketSession(Date.parse("2026-01-05T14:30:00Z")),summer=getMarketSession(Date.parse("2026-07-06T13:30:00Z"));
+check("London/New York overlap is DST-aware",winter.overlap&&summer.overlap&&winter.londonHour===14.5&&winter.newYorkHour===9.5&&summer.londonHour===14.5&&summer.newYorkHour===9.5,"winter and summer overlap");
+const londonOnly=Date.parse("2026-01-05T08:30:00Z");
+check("Session allowlists distinguish London from New York",isSessionAllowed(londonOnly,["london"])&&!isSessionAllowed(londonOnly,["new_york"]),"London open, New York closed");
+const news=parseNewsEventsCsv("timestamp_utc,impact,event\n2026-01-05T13:30:00Z,high,US CPI\n2026-01-07T15:00:00Z,low,Minor release");
+check("News calendar parser retains UTC timestamps and impact",news.length===2&&news[0].impact==="high"&&news[1].impact==="low","two parsed events");
+check("High-impact event blackout intersects the correct hourly candle",isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"),Date.parse("2026-01-05T14:00:00Z"),news)&&!isNewsBlackout(Date.parse("2026-01-05T14:00:00Z"),Date.parse("2026-01-05T15:00:00Z"),news),"30-minute pre/post window");
+const temporalGenome=createGenome({kind:"predicate",feature:"london_ny_overlap",period:5,operator:"gte",threshold:0},{kind:"predicate",feature:"london_ny_overlap",period:5,operator:"lt",threshold:0});
+const temporalSignals=computeGenomeSignals(temporalGenome,candles);
+check("Genetic DSL evaluates session predicates",temporalSignals.buyCount>0&&temporalSignals.sellCount===0,`buy signals=${temporalSignals.buyCount}`);
+const capBacktest=evaluateGenomeOnCandles(temporalGenome,candles,{initialCapital:5000,quoteOrderUsd:1000,maxSinglePositionPct:5});
+check("Backtest rejects orders above the live-equivalent exposure cap",capBacktest.metrics.trades===0,`trades=${capBacktest.metrics.trades}`);
+const noSession=evaluateGenomeOnCandles(temporalGenome,candles,{initialCapital:5000,quoteOrderUsd:1000,allowedSessions:[]});
+check("Session allowlist blocks entries but preserves returns",noSession.metrics.trades===0&&noSession.periodReturnsPct.length===candles.length-1,`trades=${noSession.metrics.trades}`);
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
 process.exitCode = failed > 0 ? 1 : 0;

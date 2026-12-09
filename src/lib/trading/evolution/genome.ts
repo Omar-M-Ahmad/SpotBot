@@ -1,5 +1,6 @@
 import { ema, rsi, sma } from "../../indicators";
 import type { Candle, Signal } from "../../types";
+import { getMarketSession, inferCandleIntervalMs } from "./marketContext";
 
 /**
  * Safe, deterministic genetic-programming substrate for Spot strategy research.
@@ -13,7 +14,9 @@ export type FeatureKey =
   | "rsi"
   | "momentum"
   | "volatility"
-  | "range_position";
+  | "range_position"
+  | "utc_hour" | "weekday_utc" | "month_utc"
+  | "london_session" | "new_york_session" | "london_ny_overlap";
 
 export type CompareOperator = "lt" | "lte" | "gt" | "gte";
 
@@ -80,8 +83,9 @@ const FEATURES: FeatureKey[] = [
   "rsi",
   "momentum",
   "volatility",
-  "range_position",
+  "range_position", "utc_hour", "weekday_utc", "month_utc", "london_session", "new_york_session", "london_ny_overlap",
 ];
+const TIME_FEATURES: FeatureKey[] = ["utc_hour","weekday_utc","month_utc","london_session","new_york_session","london_ny_overlap"];
 const OPERATORS: CompareOperator[] = ["lt", "lte", "gt", "gte"];
 const MAX_RULE_DEPTH = 4;
 const MIN_PERIOD = 5;
@@ -199,14 +203,19 @@ function thresholdBounds(feature: FeatureKey): [number, number] | null {
     case "volatility":
       return [0, 20];
     case "range_position":
-      return [0, 1];
+    case "london_session":
+    case "new_york_session":
+    case "london_ny_overlap": return [0, 1];
+    case "utc_hour": return [0, 24];
+    case "weekday_utc": return [0, 6];
+    case "month_utc": return [1, 12];
     default:
       return null;
   }
 }
 
 function randomPredicate(rng: SeededRandom): PredicateNode {
-  const feature = rng.pick(FEATURES);
+  const feature = rng.next()<0.25 ? rng.pick(TIME_FEATURES) : rng.pick(FEATURES.filter(x=>!TIME_FEATURES.includes(x)));
   const bounds = thresholdBounds(feature) as [number, number];
   const threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
   return {
@@ -353,6 +362,20 @@ export function evaluateRule(rule: RuleNode, resolve: FeatureResolver): boolean 
 
 function buildFeatureSeries(candles: Candle[], feature: FeatureKey, period: number): (number | null)[] {
   const closes = candles.map((c) => c.c);
+  if(TIME_FEATURES.includes(feature)){
+    const intervalMs=inferCandleIntervalMs(candles.map(c=>c.t));
+    return candles.map(c=>{const decisionTime=c.t+intervalMs,date=new Date(decisionTime),session=getMarketSession(decisionTime);
+      switch(feature){
+        case "utc_hour":return date.getUTCHours()+date.getUTCMinutes()/60;
+        case "weekday_utc":return date.getUTCDay();
+        case "month_utc":return date.getUTCMonth()+1;
+        case "london_session":return session.london?1:0;
+        case "new_york_session":return session.newYork?1:0;
+        case "london_ny_overlap":return session.overlap?1:0;
+        default:return null;
+      }
+    });
+  }
   if (feature === "close_vs_sma" || feature === "close_vs_ema") {
     const averages = feature === "close_vs_sma" ? sma(closes, period) : ema(closes, period);
     return closes.map((close, i) => {

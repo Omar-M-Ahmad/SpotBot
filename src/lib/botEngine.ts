@@ -71,15 +71,16 @@ async function rollingWinRate(botId: string): Promise<number> {
   return wins / sells.length;
 }
 
-/** خسارة اليوم المحققة (من بداية يوم UTC) */
-async function realizedPnlToday(botId: string): Promise<number> {
-  const startOfDay = new Date();
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const agg = await db.trade.aggregate({
-    where: { botId, side: "SELL", createdAt: { gte: startOfDay } },
-    _sum: { pnl: true },
-  });
-  return agg._sum.pnl ?? 0;
+/** Persist one UTC-day equity reference; a concurrent tick never overwrites it. */
+async function getDailyEquityBaseline(botId:string,currentEquity:number,startedAt:Date|null):Promise<number>{
+ const start=new Date();start.setUTCHours(0,0,0,0);const id=`daily_equity_baseline:${botId}:${start.toISOString().slice(0,10)}`;
+ const old=await db.systemState.findUnique({where:{id}});
+ if(old){const n=Number(old.value);if(!Number.isFinite(n)||n<=0)throw Error("Invalid persisted daily equity baseline");return n;}
+ let baseline=currentEquity;
+ if(!startedAt||startedAt.getTime()<start.getTime()){const snap=await db.equitySnapshot.findFirst({where:{botId,createdAt:{lt:start}},orderBy:{createdAt:"desc"},select:{equity:true}});if(snap&&Number.isFinite(snap.equity)&&snap.equity>0)baseline=snap.equity;}
+ if(!Number.isFinite(baseline)||baseline<=0)throw Error("Cannot establish daily equity baseline");
+ try{await db.systemState.create({data:{id,value:String(baseline)}});return baseline;}
+ catch{const raced=await db.systemState.findUnique({where:{id}});const n=Number(raced?.value);if(!Number.isFinite(n)||n<=0)throw Error("Could not persist daily equity baseline");return n;}
 }
 
 /** أقصى equity تاريخي من اللقطات */
@@ -204,7 +205,7 @@ async function executeBuy(
   const exposureGate = evaluateSpotBuyGuard({
     cash: cfg.balanceQuote,
     equity: equityNow,
-    requestedQuote: Math.min(cfg.quoteOrderUsd, cfg.balanceQuote),
+    requestedQuote: cfg.quoteOrderUsd,
     feeRate: cfg.feeRate,
     positionQty: cfg.positionQty,
     positionValue: cfg.positionQty * livePrice,
@@ -527,6 +528,7 @@ export async function botTick(): Promise<BotTickResult> {
           return toState(BOT_ID, actions);
         }
         const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
+        const dayStartEquity=await getDailyEquityBaseline(cfg.id,equityNow,cfg.startedAt);
         const risk = await assessRisk({
           botId: cfg.id,
           interval,
@@ -535,7 +537,8 @@ export async function botTick(): Promise<BotTickResult> {
           balanceQuote: cfg.balanceQuote,
           positionQty: cfg.positionQty,
           equity: equityNow,
-          realizedPnlToday: await realizedPnlToday(cfg.id),
+          dailyPnlToday:equityNow-dayStartEquity,
+          dailyStartEquity:dayStartEquity,
           peakEquity: await peakEquity(cfg.id, equityNow),
         });
         if (anyCriticalFlag(risk)) {

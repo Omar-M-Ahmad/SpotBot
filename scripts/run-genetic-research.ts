@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
+import { parseNewsEventsCsv, type MarketSession } from "../src/lib/trading/evolution/marketContext";
 import { countGenomePredicates } from "../src/lib/trading/evolution/genome";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
 import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
@@ -67,14 +68,11 @@ function parseCandles(csv: string): Candle[] {
   return candles;
 }
 
-function aggregateReturnsPct(returnsPct: number[], barsPerPeriod: number): number[] {
-  const aggregated: number[] = [];
-  for (let start = 0; start < returnsPct.length; start += barsPerPeriod) {
-    const factor = returnsPct.slice(start, start + barsPerPeriod)
-      .reduce((equity, value) => equity * (1 + value / 100), 1);
-    aggregated.push((factor - 1) * 100);
-  }
-  return aggregated;
+function aggregateUtcDailyReturnsPct(returnsPct:number[],times:number[]):number[]{
+ if(returnsPct.length!==times.length)throw Error("Daily return timestamps do not align");
+ const daily=new Map<number,{factor:number;bars:number}>();
+ for(let i=0;i<returnsPct.length;i++){const day=Math.floor(times[i]/86400000),row=daily.get(day)??{factor:1,bars:0};row.factor*=1+returnsPct[i]/100;row.bars++;daily.set(day,row);}
+ return [...daily.entries()].sort((a,b)=>a[0]-b[0]).filter(([,v])=>v.bars===24).map(([,v])=>(v.factor-1)*100);
 }
 
 async function main(): Promise<void> {
@@ -93,7 +91,12 @@ async function main(): Promise<void> {
   const slippageRate = Number(args.slippage ?? 0.0005);
   const minHoldCandles = Number(args["min-hold"] ?? 6);
   const cooldownCandles = Number(args.cooldown ?? 6);
-  const holdoutFraction = Number(args["holdout-fraction"] ?? 0.2);
+  const holdoutFraction=Number(args["holdout-fraction"]??0.2);
+  const sessionArg=(args["session-filter"]??"all") as "all"|MarketSession;
+  if(!["all","london","new_york","overlap"].includes(sessionArg))throw Error("--session-filter must be all, london, new_york, or overlap");
+  const newsBefore=Number(args["news-before-minutes"]??30),newsAfter=Number(args["news-after-minutes"]??30);
+  if(![newsBefore,newsAfter].every(Number.isFinite)||newsBefore<0||newsBefore>1440||newsAfter<0||newsAfter>1440)throw Error("News blackout windows must be between 0 and 1440 minutes");
+  const newsEvents=args.events?parseNewsEventsCsv(await readFile(resolve(args.events),"utf8")):[];
   if (!Number.isFinite(holdoutFraction) || holdoutFraction < 0.1 || holdoutFraction > 0.3) {
     throw new Error("--holdout-fraction must be between 0.1 and 0.3");
   }
@@ -102,10 +105,8 @@ async function main(): Promise<void> {
     throw new Error("Development and diagnostic holdout must each contain enough candles");
   }
   const development = candles.slice(0, holdoutStart);
-  const backtest = {
-    initialCapital: 10_000, quoteOrderUsd: 2_000, feeRate, slippageRate,
-    minHoldCandles, cooldownCandles,
-  };
+  const backtest={initialCapital:10000,quoteOrderUsd:2000,feeRate,slippageRate,minHoldCandles,cooldownCandles,maxSinglePositionPct:25,
+    allowedSessions:sessionArg==="all"?undefined:[sessionArg],newsEvents,newsBlackoutBeforeMinutes:newsBefore,newsBlackoutAfterMinutes:newsAfter};
 
   // Development-only chronological validation. The final diagnostic segment is excluded.
   const nestedWalkForward = runGenomeWalkForwardOnCandles(development, {
@@ -121,11 +122,7 @@ async function main(): Promise<void> {
   const holdout = evaluateGenomeOnCandles(selected, candles, {
     ...backtest, evaluationStartIndex: holdoutStart,
   });
-  const noPatienceControl = evaluateGenomeOnCandles(selected, candles, {
-    initialCapital: backtest.initialCapital, quoteOrderUsd: backtest.quoteOrderUsd,
-    feeRate, slippageRate, evaluationStartIndex: holdoutStart,
-    minHoldCandles: 0, cooldownCandles: 0,
-  });
+  const noPatienceControl=evaluateGenomeOnCandles(selected,candles,{...backtest,evaluationStartIndex:holdoutStart,minHoldCandles:0,cooldownCandles:0});
 
   // CSCV is calculated on a frozen finalist pool and equal contiguous development slices.
   // Because these finalists were evolved using the full development period, this is a
@@ -147,7 +144,7 @@ async function main(): Promise<void> {
     return row;
   });
   const pbo = calculatePboCscv(candidateReturns);
-  const dailyReturnsPct = aggregateReturnsPct(holdout.periodReturnsPct, 24);
+  const dailyReturnsPct=aggregateUtcDailyReturnsPct(holdout.periodReturnsPct,candles.slice(holdoutStart).map(c=>c.t));
   const dsr = calculateDeflatedSharpeRatio(
     dailyReturnsPct.map((value) => value / 100),
     Math.max(1, search.trialsEvaluated),
@@ -168,7 +165,9 @@ async function main(): Promise<void> {
     },
     config: {
       populationSize, generations, seed, minTrades, feeRate, slippageRate,
-      minHoldCandles, cooldownCandles, holdoutFraction, pboSlices: sliceCount,
+      minHoldCandles,cooldownCandles,holdoutFraction,pboSlices:sliceCount,sessionFilter:sessionArg,maxSinglePositionPct:25,
+      newsEventsLoaded:newsEvents.length,newsBlackoutBeforeMinutes:newsBefore,newsBlackoutAfterMinutes:newsAfter,
+      newsCalendarCoverage:args.events?"user-supplied point-in-time calendar":"NOT_PROVIDED; no historical news exclusion can be claimed",
     },
     development: {
       from: development[0].t, to: development[development.length - 1].t,
@@ -192,7 +191,7 @@ async function main(): Promise<void> {
       classification: "NOT_PRISTINE: this historical dataset and its aggregate results were inspected in prior research. Do not treat this as a confirmatory final test.",
       selectedStrategy: {
         genomeId: selected.id, predicateCount: countGenomePredicates(selected),
-        metrics: holdout.metrics, periodObservations: dailyReturnsPct.length, period: "24-candle compounded daily returns",
+        metrics: holdout.metrics, periodObservations: dailyReturnsPct.length, period: "complete UTC calendar days, compounded from hourly portfolio returns",
         dsr,
         threeDayBlockBootstrapMeanDailyReturnPct: bootstrap,
       },
@@ -204,7 +203,7 @@ async function main(): Promise<void> {
     acceptance: {
       statisticalImplementation: "implemented",
       cscvPbo: "computed conditionally on frozen finalists; full-search unbiased PBO remains limited",
-      deflatedSharpe: "computed using hourly portfolio returns and unique evaluated genome count",
+      deflatedSharpe: "computed using complete UTC calendar-day portfolio returns and unique evaluated genome count",
       finalUntouchedHoldout: "NOT_AVAILABLE; requires future candles collected after the research cutoff and frozen before inspection",
       tradingApproval: false,
     },
@@ -218,6 +217,8 @@ async function main(): Promise<void> {
   console.log(`DSR probability (daily returns): ${(dsr.deflatedSharpeRatio * 100).toFixed(2)}%; trials=${dsr.trials}; daily observations=${dsr.observations}`);
   console.log(`Diagnostic holdout return: ${holdout.metrics.returnPct.toFixed(3)}%; trades=${holdout.metrics.trades}; max DD=${holdout.metrics.maxDrawdownPct.toFixed(3)}%`);
   console.log(`Daily mean-return CI (3-day blocks): [${bootstrap.lower95.toFixed(6)}%, ${bootstrap.upper95.toFixed(6)}%]`);
+  console.log(`Session filter: ${sessionArg}; high-impact events loaded: ${newsEvents.length}; blackout=${newsBefore}m before / ${newsAfter}m after`);
+  if(!args.events)console.log("WARNING: no event calendar supplied; this run does not exclude historical news windows.");
   console.log(`Patience profile: hold ${minHoldCandles} candles; cooldown ${cooldownCandles} candles`);
   console.log(`Same genome without patience: return=${noPatienceControl.metrics.returnPct.toFixed(3)}%, trades=${noPatienceControl.metrics.trades}, max DD=${noPatienceControl.metrics.maxDrawdownPct.toFixed(3)}%`);
   console.log(`Selected genome complexity: ${countGenomePredicates(selected)} predicates; training trades=${search.bestBacktest.metrics.trades}`);
