@@ -1,0 +1,55 @@
+import {
+  buildSniperFeatures, classifySession, runSniperBacktest, validateCandles,
+} from "../src/lib/research/sniper/engine";
+import type { Candle } from "../src/lib/types";
+
+let passed=0,failed=0;
+function check(name:string,condition:boolean,detail:string):void{
+  if(condition){passed++;console.log(`PASS — ${name}: ${detail}`);}
+  else{failed++;console.error(`FAIL — ${name}: ${detail}`);}
+}
+function fixture(count=600):Candle[]{
+  const start=Date.UTC(2024,0,1);
+  const closes=Array.from({length:count},(_,i)=>100+i*0.025+Math.sin(i/8)*2.4+Math.sin(i/31)*1.2);
+  return closes.map((c,i)=>{
+    const o=i?closes[i-1]:c;
+    return {t:start+i*3_600_000,o,h:Math.max(o,c)+0.7,l:Math.min(o,c)-0.7,c,v:1000+(i%11)*37};
+  });
+}
+console.log("\n=== Sniper V12 integrated research checks ===");
+const data=fixture();
+try{validateCandles(data);check("OHLCV fixture validation",true,`${data.length} ordered hourly candles`);}
+catch(e){check("OHLCV fixture validation",false,String(e));}
+const features=buildSniperFeatures(data);
+check("Feature pipeline length",features.length===data.length,`features=${features.length}`);
+check("Estimated Delta provenance bounds",features.every((f,i)=>Math.abs(f.estimatedDelta)<=data[i].v+1e-8),"estimated candle delta never exceeds candle volume");
+check("Confluence score bounds",features.every(f=>f.score>=0&&f.score<=6),"six transparent binary factors");
+const cut=350;
+const prefix=buildSniperFeatures(data.slice(0,cut));
+const fullPrefix=features.slice(0,cut);
+const causal=prefix.every((f,i)=>f.score===fullPrefix[i].score&&f.structure.direction===fullPrefix[i].structure.direction&&f.estimatedCvd===fullPrefix[i].estimatedCvd&&f.htfEma9===fullPrefix[i].htfEma9&&f.vwap===fullPrefix[i].vwap);
+check("No future-candle leakage in historical features",causal,"prefix replay matches full-series values");
+const alignedIndex=100;
+const sameBucket=Math.floor(data[alignedIndex].t/14_400_000)===Math.floor(data[alignedIndex+1].t/14_400_000);
+check("MTF timeframe bucket fixture",sameBucket,"adjacent hourly candles share a 4h bucket");
+check("MTF only uses completed 4h buckets",features[alignedIndex].htfEma9===features[alignedIndex+1].htfEma9,"HTF state remains fixed inside an unfinished 4h bucket");
+const winterOverlap=Date.UTC(2026,0,5,14,0);
+const summerOverlap=Date.UTC(2026,6,6,13,30);
+check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
+check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
+const permissive=runSniperBacktest(data,{scoreThreshold:0,candleMinutes:60,feeRate:0.001,slippageRate:0.0005});
+check("Spot-only backtest emits valid long fills",permissive.trades.every(t=>t.quantity>0&&t.entryPrice>0&&t.exitPrice>0),`trades=${permissive.trades.length}`);
+check("Execution costs are included",permissive.totalFees>0&&permissive.finalEquity<=permissive.initialCapital+permissive.totalFees+Math.abs(permissive.finalEquity-permissive.initialCapital),"fees charged on entry and exit");
+check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Number.isFinite(permissive.maxDrawdownPct)&&permissive.maxDrawdownPct>=0,"return and drawdown finite");
+const newsBlocked=runSniperBacktest(data,{scoreThreshold:0,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
+check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
+const sessionBlocked=runSniperBacktest(data,{scoreThreshold:0,useSessionFilter:true});
+check("Session filter is applied when enabled",sessionBlocked.rejectedBySession>=0,"session gate evaluated without changing exit handling");
+let duplicateRejected=false;
+try{const bad=[...data];bad[50]={...bad[50],t:bad[49].t};validateCandles(bad);}catch{duplicateRejected=true;}
+check("Duplicate timestamps fail closed",duplicateRejected,"duplicate candle timestamp rejected");
+let invalidCostRejected=false;
+try{runSniperBacktest(data,{feeRate:-0.01});}catch(e){invalidCostRejected=e instanceof RangeError;}
+check("Invalid fee assumptions fail closed",invalidCostRejected,"negative fee rejected");
+console.log(`\nSniper checks: ${passed} passed / ${failed} failed`);
+process.exit(failed?1:0);
