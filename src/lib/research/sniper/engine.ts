@@ -182,7 +182,7 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   for(let i=0;i<data.length;i++){
     const c=data[i],atr=atrAt(data,i);
     const day=Math.floor(c.t/86_400_000);
-    if(day!==utcDay){cvd=0;pv=0;pv2=0;vol=0;utcDay=day;}
+    if(day!==utcDay){cvd=0;pv=0;pv2=0;utcDay=day;}
     const spread=c.h-c.l;
     const estimatedDelta=spread>0 ? c.v*((2*c.c-c.h-c.l)/spread) : 0;
     cvd+=estimatedDelta; cvdHistory.push(cvd);
