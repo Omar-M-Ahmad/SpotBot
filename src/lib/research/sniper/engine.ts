@@ -178,6 +178,7 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   let priorPivotLowPrice:number|null=null,priorPivotLowCvd:number|null=null;
   let priorPivotHighPrice:number|null=null,priorPivotHighCvd:number|null=null;
   let nyDate="",orbHigh:number|null=null,orbLow:number|null=null,orbReady=false;
+  let htfPointer=-1;
   for(let i=0;i<data.length;i++){
     const c=data[i],atr=atrAt(data,i);
     const day=Math.floor(c.t/86_400_000);
@@ -234,7 +235,8 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     }
     if(ny.minute>=630&&orbHigh!==null&&orbLow!==null) orbReady=true;
     const bucket=Math.floor(c.t/14_400_000);
-    const htfKey=htfKeys.filter(k=>k<bucket).at(-1);
+    while(htfPointer+1<htfKeys.length&&htfKeys[htfPointer+1]<bucket) htfPointer++;
+    const htfKey=htfPointer<0?undefined:htfKeys[htfPointer];
     const htf=htfKey===undefined?null:htfEma.get(htfKey)??null;
     const bullishStructure=direction===1&&c.c>(ema20[i]??Infinity);
     const liquiditySweep=sweptLow;
