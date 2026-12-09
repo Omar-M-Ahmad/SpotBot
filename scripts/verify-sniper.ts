@@ -33,7 +33,7 @@ const alignedIndex=100;
 const sameBucket=Math.floor(data[alignedIndex].t/14_400_000)===Math.floor(data[alignedIndex+1].t/14_400_000);
 check("MTF timeframe bucket fixture",sameBucket,"adjacent hourly candles share a 4h bucket");
 check("MTF only uses completed 4h buckets",features[alignedIndex].htfEma9===features[alignedIndex+1].htfEma9,"HTF state remains fixed inside an unfinished 4h bucket");
-const winterOverlap=Date.UTC(2026,0,5,14,0);
+const winterOverlap=Date.UTC(2026,0,5,14,30);
 const summerOverlap=Date.UTC(2026,6,6,13,30);
 check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
 check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
@@ -44,7 +44,8 @@ check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Numbe
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:0,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
 const sessionBlocked=runSniperBacktest(data,{scoreThreshold:0,useSessionFilter:true});
-check("Session filter is applied when enabled",sessionBlocked.rejectedBySession>=0,"session gate evaluated without changing exit handling");
+check("Session filter is applied when enabled",sessionBlocked.rejectedBySession>0,`off-session entries rejected=${sessionBlocked.rejectedBySession}`);
+check("1h data does not fabricate 09:30 ORB",features.every(f=>!f.orbReady),"ORB intentionally unavailable at 60m resolution");
 let duplicateRejected=false;
 try{const bad=[...data];bad[50]={...bad[50],t:bad[49].t};validateCandles(bad);}catch{duplicateRejected=true;}
 check("Duplicate timestamps fail closed",duplicateRejected,"duplicate candle timestamp rejected");
