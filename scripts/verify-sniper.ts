@@ -24,6 +24,8 @@ const features=buildSniperFeatures(data);
 check("Feature pipeline length",features.length===data.length,`features=${features.length}`);
 check("Estimated Delta provenance bounds",features.every((f,i)=>Math.abs(f.estimatedDelta)<=data[i].v+1e-8),"estimated candle delta never exceeds candle volume");
 check("Confluence score bounds",features.every(f=>f.score>=0&&f.score<=6),"six transparent binary factors");
+check("VWAP deviation bands are ordered",features.every(f=>f.vwap===null||(f.vwapLower!==null&&f.vwapUpper!==null&&f.vwapLower<=f.vwap&&f.vwap<=f.vwapUpper)),"weighted ±2σ bands around VWAP");
+check("Moving-average overlays include the long EMA",features[220].ema10!==null&&features[220].ema20!==null&&features[220].ema50!==null&&features[220].ema210!==null,"EMA10/20/50/210 available after warmup");
 const cut=350;
 const pivotFixture:Candle[]=Array.from({length:60},(_,i)=>({t:Date.UTC(2024,0,1)+i*3_600_000,o:100,h:i===25?110:101,l:99,c:100,v:1000}));
 const pivotFeatures=buildSniperFeatures(pivotFixture);
