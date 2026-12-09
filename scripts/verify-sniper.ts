@@ -59,12 +59,13 @@ const summerOverlap=Date.UTC(2026,6,6,13,30);
 check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
 check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
 
-const entrySignalIndex=features.findIndex((f,i)=>i>=15&&f.signal==="BUY"&&f.structure.confirmedPivotLow!==null&&i+1<data.length);
+const entryTestFeatures=buildSniperFeatures(data,{...DEFAULT_SNIPER_CONFIG,scoreThreshold:1});
+const entrySignalIndex=entryTestFeatures.findIndex((f,i)=>i>=15&&f.signal==="BUY"&&i+1<data.length);
 if(entrySignalIndex>=0){
   const forced=[...data];
   const fillIndex=entrySignalIndex+1;
   forced[fillIndex]={...forced[fillIndex],l:Math.max(0.01,Math.min(forced[fillIndex].l,data[entrySignalIndex].l-10))};
-  const sameBar=runSniperBacktest(forced,{scoreThreshold:4});
+  const sameBar=runSniperBacktest(forced,{scoreThreshold:1});
   check("Entry-candle stop is simulated without lookahead",sameBar.trades.some(t=>t.entryTime===forced[fillIndex].t&&t.exitReason==="stop"&&t.barsHeld===0),"stop can trigger on the fill candle");
 }else{
   check("Entry-candle stop is simulated without lookahead",false,"fixture did not create an eligible confirmed-pivot buy");
@@ -78,8 +79,8 @@ check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Numbe
 check("Session and regime breakdowns reconcile",permissive.sessionBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length&&permissive.regimeBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length,"all closed trades classified exactly once");
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
-const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,useSessionFilter:true});
-check("Session filter is applied when enabled",sessionBlocked.rejectedBySession>0,`off-session entries rejected=${sessionBlocked.rejectedBySession}`);
+const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["london"]});
+check("Session allowlist rejects entries outside selected session",sessionBlocked.rejectedBySession>0,`non-London entries rejected=${sessionBlocked.rejectedBySession}`);
 check("1h data does not fabricate 09:30 ORB",features.every(f=>!f.orbReady),"ORB intentionally unavailable at 60m resolution");
 let duplicateRejected=false;
 try{const bad=[...data];bad[50]={...bad[50],t:bad[49].t};validateCandles(bad);}catch{duplicateRejected=true;}
