@@ -377,9 +377,26 @@ check(
 
 const winter=getMarketSession(Date.parse("2026-01-05T14:30:00Z")),summer=getMarketSession(Date.parse("2026-07-06T13:30:00Z"));
 check("London/New York overlap is DST-aware",winter.overlap&&summer.overlap&&winter.londonHour===14.5&&winter.newYorkHour===9.5&&summer.londonHour===14.5&&summer.newYorkHour===9.5,"winter and summer overlap");
+const sydneyOnly = Date.parse("2026-01-05T20:30:00Z");
+const asiaOnly = Date.parse("2026-01-05T08:00:00Z");
+check("Sydney session is detected in its local weekday window", getMarketSession(sydneyOnly).sydney, "Sydney local morning");
+check("Tokyo/Asia session is detected independently", getMarketSession(asiaOnly).asia, "Tokyo local morning");
+check("Session allowlists support Sydney and Asia independently", isSessionAllowed(sydneyOnly, ["sydney"]) && !isSessionAllowed(sydneyOnly, ["asia"]) && isSessionAllowed(asiaOnly, ["asia"]), "Sydney and Tokyo filters");
+const sydneyJanuary = getMarketSession(Date.parse("2026-01-05T00:00:00Z"));
+const sydneyJuly = getMarketSession(Date.parse("2026-07-06T00:00:00Z"));
+check("Sydney session follows Australian daylight-saving transitions", sydneyJanuary.sydneyHour === 11 && sydneyJuly.sydneyHour === 10, "UTC-to-Sydney seasonal offset");
 const londonOnly=Date.parse("2026-01-05T08:30:00Z");
 check("Session allowlists distinguish London from New York",isSessionAllowed(londonOnly,["london"])&&!isSessionAllowed(londonOnly,["new_york"]),"London open, New York closed");
 const news=parseNewsEventsCsv("timestamp_utc,impact,event\n2026-01-05T13:30:00Z,high,US CPI\n2026-01-07T15:00:00Z,low,Minor release");
+let invalidEventRejected = false;
+try {
+  isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"), Date.parse("2026-01-05T14:00:00Z"), [
+    { timestamp: Number.NaN, impact: "high", event: "Broken event" },
+  ]);
+} catch {
+  invalidEventRejected = true;
+}
+check("Malformed scheduled news fails closed instead of silently disabling the filter", invalidEventRejected, "invalid event rejected");
 check("News calendar parser retains UTC timestamps and impact",news.length===2&&news[0].impact==="high"&&news[1].impact==="low","two parsed events");
 check("High-impact event blackout intersects the correct hourly candle",isNewsBlackout(Date.parse("2026-01-05T13:00:00Z"),Date.parse("2026-01-05T14:00:00Z"),news)&&!isNewsBlackout(Date.parse("2026-01-05T14:00:00Z"),Date.parse("2026-01-05T15:00:00Z"),news),"30-minute pre/post window");
 const electionNews=parseNewsEventsCsv("timestamp_utc,impact,event,before_minutes,after_minutes\n2026-11-03T00:00:00Z,high,US election,1440,2880");

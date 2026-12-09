@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
-import { parseNewsEventsCsv, type MarketSession } from "../src/lib/trading/evolution/marketContext";
+import { inferCandleIntervalMs, parseNewsEventsCsv, type MarketSession } from "../src/lib/trading/evolution/marketContext";
 import { countGenomePredicates } from "../src/lib/trading/evolution/genome";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
 import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
@@ -93,10 +93,32 @@ async function main(): Promise<void> {
   const cooldownCandles = Number(args.cooldown ?? 6);
   const holdoutFraction=Number(args["holdout-fraction"]??0.2);
   const sessionArg=(args["session-filter"]??"all") as "all"|MarketSession;
-  if(!["all","london","new_york","overlap"].includes(sessionArg))throw Error("--session-filter must be all, london, new_york, or overlap");
+  if(!["all","sydney","asia","london","new_york","overlap"].includes(sessionArg))throw Error("--session-filter must be all, sydney, asia, london, new_york, or overlap");
   const newsBefore=Number(args["news-before-minutes"]??30),newsAfter=Number(args["news-after-minutes"]??30);
   if(![newsBefore,newsAfter].every(Number.isFinite)||newsBefore<0||newsBefore>1440||newsAfter<0||newsAfter>1440)throw Error("News blackout windows must be between 0 and 1440 minutes");
+  if (!args.events && args["allow-missing-news-calendar"] !== "true") {
+    throw new Error("A timestamped historical news calendar is required. Supply --events path.csv with --news-calendar-source, --news-calendar-from and --news-calendar-to, or explicitly pass --allow-missing-news-calendar true for an unfiltered exploratory run.");
+  }
   const newsEvents=args.events?parseNewsEventsCsv(await readFile(resolve(args.events),"utf8")):[];
+  if (args.events && newsEvents.length === 0) throw new Error("News calendar contains no events; verify the file and date coverage before research.");
+  let newsCalendarMetadata: { source: string; from: number; to: number } | null = null;
+  if (args.events) {
+    const source = args["news-calendar-source"]?.trim();
+    const fromText = args["news-calendar-from"] ?? "";
+    const toText = args["news-calendar-to"] ?? "";
+    const hasExplicitZone = (value: string) => /(Z|[+-]\d{2}:?\d{2})$/i.test(value);
+    if (!source || !fromText || !toText || !hasExplicitZone(fromText) || !hasExplicitZone(toText)) {
+      throw new Error("News calendar requires --news-calendar-source and explicit-offset --news-calendar-from/--news-calendar-to timestamps.");
+    }
+    const from = Date.parse(fromText);
+    const to = Date.parse(toText);
+    const candleIntervalMs = inferCandleIntervalMs(candles.map((candle) => candle.t));
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from ||
+        from > candles[0].t || to < candles[candles.length - 1].t + candleIntervalMs) {
+      throw new Error("Declared news-calendar coverage must span the complete candle history, including the final candle interval.");
+    }
+    newsCalendarMetadata = { source, from, to };
+  }
   if (!Number.isFinite(holdoutFraction) || holdoutFraction < 0.1 || holdoutFraction > 0.3) {
     throw new Error("--holdout-fraction must be between 0.1 and 0.3");
   }
@@ -167,7 +189,9 @@ async function main(): Promise<void> {
       populationSize, generations, seed, minTrades, feeRate, slippageRate,
       minHoldCandles,cooldownCandles,holdoutFraction,pboSlices:sliceCount,sessionFilter:sessionArg,maxSinglePositionPct:25,
       newsEventsLoaded:newsEvents.length,newsBlackoutBeforeMinutes:newsBefore,newsBlackoutAfterMinutes:newsAfter,
-      newsCalendarCoverage:args.events?"user-supplied point-in-time calendar":"NOT_PROVIDED; no historical news exclusion can be claimed",
+      newsCalendar:newsCalendarMetadata ? { source:newsCalendarMetadata.source, coverageFrom:newsCalendarMetadata.from, coverageTo:newsCalendarMetadata.to, declaredCoverage:"covers all candles and the final candle interval; source completeness remains externally auditable" } : null,
+      newsCalendarCoverage:args.events?"user-supplied timestamped calendar with declared full-range coverage":"EXPLICITLY_DISABLED_FOR_EXPLORATORY_RUN",
+      missingNewsCalendarOverride:args["allow-missing-news-calendar"] === "true",
     },
     development: {
       from: development[0].t, to: development[development.length - 1].t,
@@ -218,7 +242,7 @@ async function main(): Promise<void> {
   console.log(`Diagnostic holdout return: ${holdout.metrics.returnPct.toFixed(3)}%; trades=${holdout.metrics.trades}; max DD=${holdout.metrics.maxDrawdownPct.toFixed(3)}%`);
   console.log(`Daily mean-return CI (3-day blocks): [${bootstrap.lower95.toFixed(6)}%, ${bootstrap.upper95.toFixed(6)}%]`);
   console.log(`Session filter: ${sessionArg}; high-impact events loaded: ${newsEvents.length}; blackout=${newsBefore}m before / ${newsAfter}m after`);
-  if(!args.events)console.log("WARNING: no event calendar supplied; this run does not exclude historical news windows.");
+  if(!args.events)console.log("WARNING: NEWS FILTER DISABLED BY EXPLICIT OVERRIDE; results are not news-adjusted.");
   console.log(`Patience profile: hold ${minHoldCandles} candles; cooldown ${cooldownCandles} candles`);
   console.log(`Same genome without patience: return=${noPatienceControl.metrics.returnPct.toFixed(3)}%, trades=${noPatienceControl.metrics.trades}, max DD=${noPatienceControl.metrics.maxDrawdownPct.toFixed(3)}%`);
   console.log(`Selected genome complexity: ${countGenomePredicates(selected)} predicates; training trades=${search.bestBacktest.metrics.trades}`);

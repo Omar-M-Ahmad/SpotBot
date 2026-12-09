@@ -16,7 +16,7 @@ export type FeatureKey =
   | "volatility"
   | "range_position"
   | "utc_hour" | "weekday_utc" | "month_utc"
-  | "london_session" | "new_york_session" | "london_ny_overlap";
+  | "sydney_session" | "asia_session" | "london_session" | "new_york_session" | "london_ny_overlap";
 
 export type CompareOperator = "lt" | "lte" | "gt" | "gte";
 
@@ -83,9 +83,9 @@ const FEATURES: FeatureKey[] = [
   "rsi",
   "momentum",
   "volatility",
-  "range_position", "utc_hour", "weekday_utc", "month_utc", "london_session", "new_york_session", "london_ny_overlap",
+  "range_position", "utc_hour", "weekday_utc", "month_utc", "sydney_session", "asia_session", "london_session", "new_york_session", "london_ny_overlap",
 ];
-const TIME_FEATURES: FeatureKey[] = ["utc_hour","weekday_utc","month_utc","london_session","new_york_session","london_ny_overlap"];
+const TIME_FEATURES: FeatureKey[] = ["utc_hour","weekday_utc","month_utc","sydney_session","asia_session","london_session","new_york_session","london_ny_overlap"];
 const OPERATORS: CompareOperator[] = ["lt", "lte", "gt", "gte"];
 const MAX_RULE_DEPTH = 4;
 const MIN_PERIOD = 5;
@@ -203,6 +203,8 @@ function thresholdBounds(feature: FeatureKey): [number, number] | null {
     case "volatility":
       return [0, 20];
     case "range_position":
+    case "sydney_session":
+    case "asia_session":
     case "london_session":
     case "new_york_session":
     case "london_ny_overlap": return [0, 1];
@@ -382,6 +384,8 @@ function buildTemporalFeatureSeries(candles: Candle[], feature: FeatureKey): (nu
       series.get("utc_hour")!.push(date.getUTCHours() + date.getUTCMinutes() / 60);
       series.get("weekday_utc")!.push(date.getUTCDay());
       series.get("month_utc")!.push(date.getUTCMonth() + 1);
+      series.get("sydney_session")!.push(session.sydney ? 1 : 0);
+      series.get("asia_session")!.push(session.asia ? 1 : 0);
       series.get("london_session")!.push(session.london ? 1 : 0);
       series.get("new_york_session")!.push(session.newYork ? 1 : 0);
       series.get("london_ny_overlap")!.push(session.overlap ? 1 : 0);
