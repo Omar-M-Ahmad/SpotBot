@@ -1,6 +1,16 @@
 name: Sniper V12 historical Spot session comparison
 
 on:
+  push:
+    branches: [research/sniper-full-engine]
+    paths:
+      - "src/lib/research/sniper/**"
+      - "scripts/verify-sniper.ts"
+      - "scripts/run-sniper-backtest.ts"
+      - "scripts/download-binance-klines.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/sniper-validation.yml"
   pull_request:
     branches: [main]
     paths:
