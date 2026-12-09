@@ -1,0 +1,78 @@
+name: Sniper V12 robustness and out-of-sample validation
+
+on:
+  push:
+    branches: [research/robustness-oos]
+    paths:
+      - "src/lib/research/sniper/**"
+      - "scripts/run-sniper-backtest.ts"
+      - "scripts/run-sniper-walk-forward.ts"
+      - "scripts/download-binance-klines.ts"
+      - "scripts/verify-sniper.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/sniper-robustness.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/lib/research/sniper/**"
+      - "scripts/run-sniper-backtest.ts"
+      - "scripts/run-sniper-walk-forward.ts"
+      - "scripts/download-binance-klines.ts"
+      - "scripts/verify-sniper.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/sniper-robustness.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sniper-robustness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  robustness:
+    name: ${{ matrix.symbol }} ${{ matrix.interval }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+        interval: [15m, 5m]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run deterministic Sniper regression tests
+        run: pnpm test:sniper
+      - name: Download three years of checksum-verified Binance Spot candles
+        run: bun run scripts/download-binance-klines.ts --symbol ${{ matrix.symbol }} --interval ${{ matrix.interval }} --years 3 --output data/${{ matrix.symbol }}_${{ matrix.interval }}.csv
+      - name: Run all-session baseline
+        run: bun run scripts/run-sniper-backtest.ts --input data/${{ matrix.symbol }}_${{ matrix.interval }}.csv --symbol ${{ matrix.symbol }} --interval ${{ matrix.interval }} --output reports/${{ matrix.symbol }}_${{ matrix.interval }}_all.json
+      - name: Run New York and overlap policy
+        run: bun run scripts/run-sniper-backtest.ts --input data/${{ matrix.symbol }}_${{ matrix.interval }}.csv --symbol ${{ matrix.symbol }} --interval ${{ matrix.interval }} --sessions new_york,overlap --output reports/${{ matrix.symbol }}_${{ matrix.interval }}_ny_overlap.json
+      - name: Run fixed-parameter rolling walk-forward OOS
+        run: bun run scripts/run-sniper-walk-forward.ts --input data/${{ matrix.symbol }}_${{ matrix.interval }}.csv --symbol ${{ matrix.symbol }} --interval ${{ matrix.interval }} --sessions new_york,overlap --output reports/${{ matrix.symbol }}_${{ matrix.interval }}_walk_forward.json
+      - name: Upload reproducible reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sniper-robustness-${{ matrix.symbol }}-${{ matrix.interval }}
+          path: reports/${{ matrix.symbol }}_${{ matrix.interval }}_*.json
+          if-no-files-found: warn
+          retention-days: 60
