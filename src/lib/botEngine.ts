@@ -12,7 +12,7 @@ import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./mar
 import { defaultParams, getStrategy } from "./strategies";
 import { planBuy, planSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
 import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
-import { evaluateSpotBuyGuard } from "./trading/executionGuard";
+import { evaluateSpotBuyGuard, isKillSwitchActive } from "./trading/executionGuard";
 import { createPrismaLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
 import { logAudit } from "./security/guard";
@@ -227,6 +227,8 @@ async function executeBuy(
   // تحديث الرصيد والمركز وسجل الصفقة داخل معاملة واحدة، مع CAS لمنع الشراء المكرر
   // عبر أكثر من عملية Node.js أو أكثر من نسخة خادم.
   const committed = await db.$transaction(async (tx) => {
+    // Re-read the emergency stop inside the atomic portfolio mutation.
+    if (await isKillSwitchActive(tx)) return false;
     const claimed = await tx.botConfig.updateMany({
       where: {
         id: cfgId,
@@ -341,6 +343,8 @@ async function executeSell(
 
   // إغلاق المركز وتسجيل البيع وتحديث المحفظة كوحدة ذرية؛ CAS يمنع إغلاق المركز مرتين.
   const committed = await db.$transaction(async (tx) => {
+    // Re-read the emergency stop inside the atomic portfolio mutation.
+    if (await isKillSwitchActive(tx)) return false;
     const claimed = await tx.botConfig.updateMany({
       where: {
         id: cfgId,
