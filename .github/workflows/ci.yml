@@ -44,6 +44,8 @@ jobs:
         run: pnpm lint
       - name: Deterministic tests
         run: pnpm test
+      - name: Binance Spot live-data integration tests
+        run: pnpm test:integration
       - name: Database transaction and concurrency tests
         run: pnpm test:db
       - name: Security regression tests
@@ -54,6 +56,8 @@ jobs:
         run: pnpm test:risk
       - name: Pre-trade execution guard tests
         run: pnpm test:execution-guard
+      - name: Order arithmetic numeric-boundary regression tests
+        run: pnpm test:order-math
       - name: Genetic strategy evolution regression tests
         run: pnpm test:evolution
       - name: Production build
