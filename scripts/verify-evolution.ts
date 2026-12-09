@@ -330,7 +330,7 @@ let invalidPboRejected = false;
 try { calculatePboCscv([[1, 2, 3], [1, 2, 3]]); } catch { invalidPboRejected = true; }
 check("PBO rejects invalid odd or undersized slice matrices", invalidPboRejected, "invalid CSCV matrix rejected");
 
-const stableReturns = Array.from({ length: 500 }, (_, i) => 0.001 + Math.sin(i * 0.37) * 0.0002);
+const stableReturns = Array.from({ length: 500 }, (_, i) => 0.000005 + Math.sin(i * 0.37) * 0.0002);
 const dsrOne = calculateDeflatedSharpeRatio(stableReturns, 1);
 const dsrMany = calculateDeflatedSharpeRatio(stableReturns, 100);
 check(
@@ -366,10 +366,10 @@ const patientBacktest = evaluateGenomeOnCandles(first[0], candles, {
 });
 check(
   "Patient execution enforces minimum holding time and cooldown without changing return-series length",
-  patientBacktest.trades <= patienceBaseline.trades &&
+  patientBacktest.trades.length <= patienceBaseline.trades.length &&
     patientBacktest.trades.every((trade) => trade.exitTime - trade.entryTime >= 4 * 3_600_000) &&
     patientBacktest.periodReturnsPct.length === candles.length - 1,
-  `baseline trades=${patienceBaseline.trades}, patient trades=${patientBacktest.trades.length}`,
+  `baseline trades=${patienceBaseline.trades.length}, patient trades=${patientBacktest.trades.length}`,
 );
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
