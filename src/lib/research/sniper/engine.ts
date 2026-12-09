@@ -17,7 +17,7 @@ export interface SniperConfig {
   orderFraction: number;
   riskFraction: number;
   candleMinutes: number;
-  useSessionFilter: boolean;
+  allowedSessions: SessionName[];
   blackoutWindows: Array<{ start: number; end: number }>;
 }
 export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
@@ -25,7 +25,7 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   minFvgAtr: 0.08, volumeLookback: 20, minVolumeRatio: 1.15,
   scoreThreshold: 4, stopAtrBuffer: 0.2, rewardRisk: 2,
   feeRate: 0.001, slippageRate: 0.0005, initialCapital: 10_000,
-  orderFraction: 0.2, riskFraction: 0.01, candleMinutes: 60, useSessionFilter: false,
+  orderFraction: 0.2, riskFraction: 0.01, candleMinutes: 60, allowedSessions: [],
   blackoutWindows: [],
 };
 export interface StructureState {
@@ -273,7 +273,7 @@ function inBlackout(t:number,windows:Array<{start:number;end:number}>):boolean {
 export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConfig>={}):SniperBacktest {
   const cfg={...DEFAULT_SNIPER_CONFIG,...overrides};
   validateCandles(candles);
-  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.riskFraction>0&&cfg.riskFraction<=0.05&&cfg.rewardRisk>0&&cfg.scoreThreshold>=1&&cfg.scoreThreshold<=6&&cfg.pivotLeft>=1&&cfg.pivotRight>=1&&cfg.volumeLookback>=1&&cfg.candleMinutes>0&&cfg.blackoutWindows.every(w=>Number.isFinite(w.start)&&Number.isFinite(w.end)&&w.start<=w.end))) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
+  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.riskFraction>0&&cfg.riskFraction<=0.05&&cfg.rewardRisk>0&&cfg.scoreThreshold>=1&&cfg.scoreThreshold<=6&&cfg.pivotLeft>=1&&cfg.pivotRight>=1&&cfg.volumeLookback>=1&&cfg.candleMinutes>0&&cfg.blackoutWindows.every(w=>Number.isFinite(w.start)&&Number.isFinite(w.end)&&w.start<=w.end)&&cfg.allowedSessions.every(session=>["sydney","asia","london","new_york","overlap","off"].includes(session)))) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
   const features=buildSniperFeatures(candles,cfg);
   let cash=cfg.initialCapital,qty=0,entry=0,stop=0,target=0,entryTime=0,entryIndex=0,totalFees=0;
   let entrySession:SessionName="off",entryRegime:"bullish"|"bearish"|"range"="range",entryScore=0;
@@ -306,12 +306,11 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     if(qty===0&&!exited&&f.signal==="BUY"){
       buySignals++;
       if(inBlackout(c.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
-      if(cfg.useSessionFilter&&(f.session==="off")){rejectedBySession++;continue;}
+      if(cfg.allowedSessions.length>0&&!cfg.allowedSessions.includes(f.session)){rejectedBySession++;continue;}
       const fill=c.o*(1+cfg.slippageRate);
-      if(f.structure.confirmedPivotLow===null) continue;
       const atr=atrAt(candles,i-1);
       if(atr===null) continue;
-      const candidateStop=Math.min(f.structure.confirmedPivotLow,prev.l)-atr*cfg.stopAtrBuffer;
+      const candidateStop=Math.min(f.structure.confirmedPivotLow??prev.l,prev.l)-atr*cfg.stopAtrBuffer;
       const risk=fill-candidateStop;
       if(risk<=0) continue;
       const maxAllocationQty=(cash*cfg.orderFraction)/(fill*(1+cfg.feeRate));
@@ -354,5 +353,5 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
   const sharpe=variance>0?mean/Math.sqrt(variance)*Math.sqrt(365*24*60/cfg.candleMinutes):null;
   const sessionBreakdown=(["sydney","asia","london","new_york","overlap","off"] as SessionName[]).map(session=>{const group=trades.filter(t=>t.entrySession===session);return {session,trades:group.length,wins:group.filter(t=>t.netPnl>0).length,netPnl:group.reduce((sum,t)=>sum+t.netPnl,0)};});
   const regimeBreakdown=(["bullish","bearish","range"] as const).map(regime=>{const group=trades.filter(t=>t.entryRegime===regime);return {regime,trades:group.length,wins:group.filter(t=>t.netPnl>0).length,netPnl:group.reduce((sum,t)=>sum+t.netPnl,0)};});
-  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,sessionBreakdown,regimeBreakdown,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta/CVD and divergence are candle-shape proxies, not aggressor-side order flow.", "Position sizing uses 1% equity risk per trade, capped at 20% notional allocation.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.", "FVG midpoint mitigation is evaluated only after the gap-creation candle closes.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
+  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,sessionBreakdown,regimeBreakdown,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta/CVD and divergence are candle-shape proxies, not aggressor-side order flow.", "Position sizing uses 1% equity risk per trade, capped at 20% notional allocation.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.", "FVG midpoint mitigation is evaluated only after the gap-creation candle closes.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "An empty allowedSessions list allows all session labels; a non-empty list restricts new entries only.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
 }
