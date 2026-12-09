@@ -58,6 +58,7 @@ model Trade {
   confidence  Float? // ثقة القرار [0..1]
   expertId    String? // الخبير المهيمن عند الدخول
   entryDecisionId String? // ربط الصفقة بقرار الدخول الأصلي
+  isFinalExit Boolean @default(true) // false for partial exits; excluded from closed-trade learning
   createdAt   DateTime  @default(now())
 
   @@index([botId, createdAt])
@@ -217,4 +218,45 @@ model BacktestRun {
   createdAt      DateTime @default(now())
 
   @@index([createdAt])
+}
+
+
+// Durable paper-order ledger. Every state transition is committed with the
+// corresponding portfolio mutation so a restart cannot replay a fill.
+model OrderIntent {
+  id              String       @id @default(cuid())
+  botId           String
+  symbol          String
+  side            String
+  source          String       @default("PAPER")
+  idempotencyKey  String       @unique
+  status          String       @default("NEW")
+  requestedQty    Float
+  requestedQuote  Float
+  executedQty     Float        @default(0)
+  averageFillPrice Float?
+  fee             Float        @default(0)
+  candleTime      Int          // UTC Unix seconds (matches Trade.candleTime)
+  rejectReason    String?
+  exchangeOrderId String?
+  lastExchangeUpdateAt DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  events          OrderEvent[]
+
+  @@index([botId, status, createdAt])
+  @@index([symbol, candleTime])
+}
+
+model OrderEvent {
+  id          String      @id @default(cuid())
+  orderId     String
+  order       OrderIntent @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fromStatus  String?
+  toStatus    String
+  eventType   String
+  payloadJson String?
+  createdAt   DateTime    @default(now())
+
+  @@index([orderId, createdAt])
 }

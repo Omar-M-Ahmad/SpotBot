@@ -58,6 +58,12 @@ jobs:
         run: pnpm test:execution-guard
       - name: Order arithmetic numeric-boundary regression tests
         run: pnpm test:order-math
+      - name: Order lifecycle state-machine regression tests
+        run: pnpm test:order-lifecycle
+      - name: Persisted order lifecycle and idempotency tests
+        run: pnpm test:order-persistence
+      - name: Binance Spot exchange filter integration tests
+        run: pnpm test:exchange-filters
       - name: Genetic strategy evolution regression tests
         run: pnpm test:evolution
       - name: Production build

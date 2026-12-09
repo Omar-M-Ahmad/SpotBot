@@ -27,6 +27,8 @@ const base: RiskContextInput = {
   dailyPnlToday:0,
   dailyStartEquity:10_000,
   peakEquity:10_000,
+  positionUnrealizedPnl:0,
+  positionCostBasis:1_000,
 };
 
 const original = Object.getOwnPropertyDescriptor(db.systemState, "findUnique");
@@ -74,8 +76,20 @@ try {
   const staleCandle = await assessRisk({ ...base, lastClosedCandleTime: now - 4 * 60 * 60_000 });
   check("Stale candle blocks trading", staleCandle.staleData, "candle age exceeds 3 intervals");
 
+  const belowDrawdown = await assessRisk({ ...base, equity: 8_001, peakEquity: 10_000 });
+  check("Drawdown below the 20% threshold does not suspend trading", !belowDrawdown.drawdownBreached, "drawdown=19.99%");
+  const exactDrawdown = await assessRisk({ ...base, equity: 8_000, peakEquity: 10_000 });
+  check("Drawdown threshold is inclusive at 20%", exactDrawdown.drawdownBreached, "drawdown=20.00%");
+
   const zeroEquity = await assessRisk({ ...base, equity: 0, peakEquity: 10_000 });
   check("Zero equity triggers the drawdown limit", zeroEquity.drawdownBreached, "drawdown=100%");
+
+  const belowPositionStop = await assessRisk({ ...base, positionUnrealizedPnl: -29.99 });
+  check("Position loss below the 3% stop threshold is allowed", !belowPositionStop.positionLossBreached, "loss=2.999%");
+  const exactPositionStop = await assessRisk({ ...base, positionUnrealizedPnl: -30 });
+  check("Position stop threshold is inclusive at 3%", exactPositionStop.positionLossBreached, "loss=3.00%");
+  const invalidPositionCost = await assessRisk({ ...base, positionCostBasis: 0 });
+  check("Open position without a valid cost basis blocks trading", invalidPositionCost.balanceInvalid, "positionCostBasis=0");
 
   const invalidPeak = await assessRisk({ ...base, peakEquity: Number.NaN });
   check("Non-finite peak equity blocks trading", invalidPeak.balanceInvalid, "peakEquity=NaN");

@@ -23,7 +23,10 @@
     "research:evolution": "bun run scripts/run-genetic-research.ts",
     "data:forward": "bun run scripts/collect-forward-klines.ts",
     "test:execution-guard": "bun run scripts/verify-execution-guard.ts",
-    "test:order-math": "bun run scripts/verify-order-math.ts"
+    "test:order-math": "bun run scripts/verify-order-math.ts",
+    "test:order-lifecycle": "bun run scripts/verify-order-lifecycle.ts",
+    "test:order-persistence": "node scripts/verify-order-persistence.mjs",
+    "test:exchange-filters": "bun run scripts/verify-exchange-filters.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

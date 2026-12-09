@@ -20,6 +20,8 @@ export interface PlannedBuy {
 }
 
 export interface PlannedSell {
+  /** كمية الأصل التي سيجري بيعها */
+  qty: number;
   /** القيمة الاسمية للبيع (كمية × سعر التنفيذ) */
   notional: number;
   /** رسوم المنصة على البيع */
@@ -108,10 +110,10 @@ export function planSell(args: {
   const { qty, price, feeRate, slippageRate } = args;
   if (![qty, price, feeRate, slippageRate].every(Number.isFinite) ||
       feeRate < 0 || feeRate >= 1 || slippageRate < 0 || slippageRate >= 1) {
-    return { notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
+    return { qty: 0, notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "مدخلات أمر غير صالحة" };
   }
   if (!(qty > 0) || !(price > 0)) {
-    return { notional: 0, fee: 0, netProceeds: 0, execPrice: price, ok: false, rejectReason: "لا يوجد مركز" };
+    return { qty: 0, notional: 0, fee: 0, netProceeds: 0, execPrice: price, ok: false, rejectReason: "لا يوجد مركز" };
   }
   const execPrice = price * (1 - slippageRate);
   const notional = qty * execPrice;
@@ -119,9 +121,91 @@ export function planSell(args: {
   const netProceeds = notional - fee;
   if (![execPrice, notional, fee, netProceeds].every(Number.isFinite) ||
       execPrice <= 0 || notional <= 0 || fee < 0 || netProceeds < 0) {
-    return { notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "نتائج حساب أمر البيع خارج النطاق العددي" };
+    return { qty: 0, notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: "نتائج حساب أمر البيع خارج النطاق العددي" };
   }
-  return { notional, fee, netProceeds, execPrice, ok: true };
+  return { qty, notional, fee, netProceeds, execPrice, ok: true };
+}
+
+
+export interface SpotTradingRules {
+  tickSize: number;
+  stepSize: number;
+  minQty: number;
+  maxQty: number;
+  minNotional: number;
+  maxNotional: number;
+}
+
+function decimalPlaces(step: number): number {
+  const text = step.toString().toLowerCase();
+  if (text.includes("e-")) return Math.min(14, Number(text.split("e-")[1]) || 0);
+  return Math.min(14, text.split(".")[1]?.length ?? 0);
+}
+
+function floorIncrement(value: number, increment: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(increment) || value < 0 || increment <= 0) return 0;
+  const units = Math.floor(value / increment + 1e-10);
+  return Number((units * increment).toFixed(decimalPlaces(increment)));
+}
+
+function ceilIncrement(value: number, increment: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(increment) || value <= 0 || increment <= 0) return 0;
+  const units = Math.ceil(value / increment - 1e-10);
+  return Number((units * increment).toFixed(decimalPlaces(increment)));
+}
+
+function validSpotRules(rules: SpotTradingRules): boolean {
+  return [rules.tickSize, rules.stepSize, rules.minQty, rules.maxQty, rules.minNotional, rules.maxNotional].every(Number.isFinite) &&
+    rules.tickSize > 0 && rules.stepSize > 0 && rules.minQty >= 0 &&
+    rules.maxQty > 0 && rules.minNotional >= 0 && rules.maxNotional >= 0;
+}
+
+/** Apply Binance MARKET filters to a paper BUY without exceeding its planned debit. */
+export function applySpotRulesToBuy(
+  plan: PlannedBuy,
+  rules: SpotTradingRules,
+  feeRate: number,
+  maxDebit: number,
+): PlannedBuy {
+  const reject = (reason: string): PlannedBuy => ({
+    qty: 0, notional: 0, fee: 0, totalDebit: 0, execPrice: 0, ok: false, rejectReason: reason,
+  });
+  if (!plan.ok || !validSpotRules(rules) || !Number.isFinite(feeRate) || feeRate < 0 || feeRate >= 1 ||
+      !Number.isFinite(maxDebit) || maxDebit <= 0) return reject("Invalid Spot trading rules or buy plan");
+  const execPrice = ceilIncrement(plan.execPrice, rules.tickSize);
+  const qty = floorIncrement(plan.qty, rules.stepSize);
+  const notional = qty * execPrice;
+  const fee = notional * feeRate;
+  const totalDebit = notional + fee;
+  if (![execPrice, qty, notional, fee, totalDebit].every(Number.isFinite) ||
+      qty < rules.minQty || qty > rules.maxQty || notional < rules.minNotional ||
+      (rules.maxNotional > 0 && notional > rules.maxNotional) || execPrice <= 0 || totalDebit > maxDebit + 1e-9) {
+    return reject("BUY violates Binance tickSize, stepSize, minQty, maxQty, minNotional, or budget");
+  }
+  return { qty, notional, fee, totalDebit, execPrice, ok: true };
+}
+
+/** Apply Binance MARKET filters to a paper SELL; any residual remains in the position. */
+export function applySpotRulesToSell(
+  plan: PlannedSell,
+  rules: SpotTradingRules,
+): PlannedSell {
+  const reject = (reason: string): PlannedSell => ({
+    qty: 0, notional: 0, fee: 0, netProceeds: 0, execPrice: 0, ok: false, rejectReason: reason,
+  });
+  if (!plan.ok || !validSpotRules(rules)) return reject("Invalid Spot trading rules or sell plan");
+  const execPrice = floorIncrement(plan.execPrice, rules.tickSize);
+  const qty = floorIncrement(plan.qty, rules.stepSize);
+  const notional = qty * execPrice;
+  const feeRate = plan.notional > 0 ? plan.fee / plan.notional : 0;
+  const fee = notional * feeRate;
+  const netProceeds = notional - fee;
+  if (![execPrice, qty, notional, fee, netProceeds].every(Number.isFinite) ||
+      qty < rules.minQty || qty > rules.maxQty || notional < rules.minNotional ||
+      (rules.maxNotional > 0 && notional > rules.maxNotional) || execPrice <= 0 || netProceeds < 0) {
+    return reject("SELL violates Binance tickSize, stepSize, minQty, maxQty, or minNotional");
+  }
+  return { qty, notional, fee, netProceeds, execPrice, ok: true };
 }
 
 /**
@@ -151,6 +235,25 @@ export function calculateRoundTripPnl(args: {
     netPnl,
     pnlPct: totalEntryCost > 0 ? (netPnl / totalEntryCost) * 100 : 0,
   };
+}
+
+
+/** Allocate the original entry fee pro rata across partial exits without double charging it. */
+export function allocateEntryFee(args: {
+  totalEntryFee: number;
+  originalQty: number;
+  soldQty: number;
+}): number {
+  const { totalEntryFee, originalQty, soldQty } = args;
+  if (![totalEntryFee, originalQty, soldQty].every(Number.isFinite) ||
+      totalEntryFee < 0 || originalQty <= 0 || soldQty <= 0 || soldQty > originalQty) {
+    throw new RangeError("Invalid entry-fee allocation");
+  }
+  const allocation = totalEntryFee * (soldQty / originalQty);
+  if (!Number.isFinite(allocation) || allocation < 0 || allocation > totalEntryFee + 1e-9) {
+    throw new RangeError("Entry-fee allocation is outside the valid range");
+  }
+  return allocation;
 }
 
 /**

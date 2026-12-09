@@ -7,15 +7,17 @@
 // 5) التعلم من الصفقات المغلقة يستمر عبر إعادة تشغيل الخادم (Prisma).
 // 6) سجل تدقيق لكل عملية حساسة.
 
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./market";
+import { getKlines, getPrice, getTickers, getSymbolTradingRules, isInterval, intervalInfo } from "./market";
 import { defaultParams, getStrategy } from "./strategies";
-import { planBuy, planSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
+import { planBuy, planSell, applySpotRulesToBuy, applySpotRulesToSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
 import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
 import { evaluateSpotBuyGuard, isKillSwitchActive } from "./trading/executionGuard";
 import { createPrismaLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
 import { logAudit } from "./security/guard";
+import { createIdempotencyKey, transitionOrder, type OrderLifecycleState, type OrderStatus } from "./trading/orderLifecycle";
 import type { BotState, BotTickResult, Interval, Signal } from "./types";
 
 const BOT_ID = "main";
@@ -61,7 +63,7 @@ function safeParseParams(json: string): Record<string, number> {
 /** نسبة نجاح آخر 20 صفقة مغلقة (0..1) */
 async function rollingWinRate(botId: string): Promise<number> {
   const sells = await db.trade.findMany({
-    where: { botId, side: "SELL" },
+    where: { botId, side: "SELL", isFinalExit: true },
     orderBy: { createdAt: "desc" },
     take: 20,
     select: { pnl: true },
@@ -151,8 +153,11 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
       : Promise.resolve(null),
   ]);
   // صافي الربح العائم يشمل رسوم الدخول المدفوعة بالفعل.
+  const remainingEntryFee = openBuyTrade && openBuyTrade.qty > 0
+    ? openBuyTrade.fee * (cfg.positionQty / openBuyTrade.qty)
+    : 0;
   const unrealizedPnl = cfg.positionQty > 0
-    ? cfg.positionQty * (price - cfg.avgEntry) - (openBuyTrade?.fee ?? 0)
+    ? cfg.positionQty * (price - cfg.avgEntry) - remainingEntryFee
     : 0;
 
   const [decisionsCount, mistakesCount] = await Promise.all([
@@ -213,6 +218,94 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
   };
 }
 
+
+/** Persist the complete paper-order lifecycle and its audit trail atomically. */
+async function persistPaperOrder(
+  tx: Prisma.TransactionClient,
+  args: {
+    botId: string;
+    symbol: string;
+    side: "BUY" | "SELL";
+    candleTime: number;
+    idempotencyKey: string;
+    qty: number;
+    quote: number;
+    price: number;
+    fee: number;
+  },
+): Promise<void> {
+  const order = await tx.orderIntent.create({
+    data: {
+      botId: args.botId,
+      symbol: args.symbol,
+      side: args.side,
+      source: "PAPER",
+      idempotencyKey: args.idempotencyKey,
+      status: "NEW",
+      requestedQty: args.qty,
+      requestedQuote: args.quote,
+      executedQty: 0,
+      fee: 0,
+      candleTime: args.candleTime,
+    },
+  });
+  let state: OrderLifecycleState = {
+    status: "NEW",
+    originalQty: args.qty,
+    executedQty: 0,
+    averageFillPrice: null,
+  };
+  await tx.orderEvent.create({
+    data: {
+      orderId: order.id,
+      fromStatus: null,
+      toStatus: "NEW",
+      eventType: "ORDER_CREATED",
+      payloadJson: JSON.stringify({ source: "PAPER", idempotencyKey: args.idempotencyKey }),
+    },
+  });
+
+  const steps: { status: OrderStatus; executedQty: number; averageFillPrice: number | null; eventType: string }[] = [
+    { status: "ACCEPTED", executedQty: 0, averageFillPrice: null, eventType: "PAPER_ACCEPTED" },
+    { status: "FILLED", executedQty: args.qty, averageFillPrice: args.price, eventType: "PAPER_FILLED" },
+  ];
+  for (const step of steps) {
+    const transition = transitionOrder(state, step.status, {
+      executedQty: step.executedQty,
+      averageFillPrice: step.averageFillPrice,
+    });
+    if (!transition.allowed) throw new Error(transition.reason ?? "Invalid paper order transition");
+    await tx.orderIntent.update({
+      where: { id: order.id },
+      data: {
+        status: transition.state.status,
+        executedQty: transition.state.executedQty,
+        averageFillPrice: transition.state.averageFillPrice,
+        fee: step.status === "FILLED" ? args.fee : 0,
+      },
+    });
+    await tx.orderEvent.create({
+      data: {
+        orderId: order.id,
+        fromStatus: state.status,
+        toStatus: transition.state.status,
+        eventType: step.eventType,
+        payloadJson: JSON.stringify({
+          executedQty: transition.state.executedQty,
+          averageFillPrice: transition.state.averageFillPrice,
+          fee: step.status === "FILLED" ? args.fee : 0,
+        }),
+      },
+    });
+    state = transition.state;
+  }
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return !!error && typeof error === "object" &&
+    "code" in error && (error as { code?: unknown }).code === "P2002";
+}
+
 /** تنفيذ أمر شراء ورقي — الرسوم داخل الميزانية (الإصلاح الحرج) */
 async function executeBuy(
   cfgId: string,
@@ -223,7 +316,8 @@ async function executeBuy(
   adaptive?: { regime: string; confidence: number; expertId: string | null; entryAtrPct: number; decisionId: string },
 ) {
   const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
-  if (!cfg || cfg.positionQty > 0) return null;
+  if (!cfg || cfg.positionQty > 0 || candleTime == null || !Number.isSafeInteger(candleTime)) return null;
+  const idempotencyKey = createIdempotencyKey({ botId: cfgId, symbol: symbol.toUpperCase(), side: "BUY", candleTime });
   const equityNow = cfg.balanceQuote + cfg.positionQty * livePrice;
   const exposureGate = evaluateSpotBuyGuard({
     cash: cfg.balanceQuote,
@@ -238,59 +332,83 @@ async function executeBuy(
     return null;
   }
   // الرياضيات المصححة: الرسوم تُدفع من داخل الميزانية — totalDebit ≤ cash مضمون رياضياً
-  const plan = planBuy({
+  let rules: Awaited<ReturnType<typeof getSymbolTradingRules>>;
+  try {
+    rules = await getSymbolTradingRules(symbol);
+  } catch (error) {
+    await logAudit("execution", "exchange_filters_unavailable", String(error).slice(0, 300));
+    return null;
+  }
+  const rawPlan = planBuy({
     cash: cfg.balanceQuote,
     orderUsd: cfg.quoteOrderUsd,
     price: livePrice,
     feeRate: cfg.feeRate,
     slippageRate: cfg.slippageRate,
+    minNotional: rules.minNotional,
   });
-  if (!plan.ok) return null;
+  if (!rawPlan.ok) return null;
+  const plan = applySpotRulesToBuy(rawPlan, rules, cfg.feeRate, Math.min(cfg.balanceQuote, cfg.quoteOrderUsd));
+  if (!plan.ok) {
+    await logAudit("execution", "buy_exchange_filter_rejected", plan.rejectReason ?? "BUY rejected by exchange filters");
+    return null;
+  }
 
   // تحديث الرصيد والمركز وسجل الصفقة داخل معاملة واحدة، مع CAS لمنع الشراء المكرر
   // عبر أكثر من عملية Node.js أو أكثر من نسخة خادم.
-  const committed = await db.$transaction(async (tx) => {
-    // Re-read the emergency stop inside the atomic portfolio mutation.
-    if (await isKillSwitchActive(tx)) return false;
-    const claimed = await tx.botConfig.updateMany({
-      where: {
-        id: cfgId,
-        status: "RUNNING",
-        positionQty: 0,
-        balanceQuote: cfg.balanceQuote,
-      },
-      data: {
-        balanceQuote: cfg.balanceQuote - plan.totalDebit,
-        positionQty: plan.qty,
-        avgEntry: plan.execPrice,
-        totalFees: cfg.totalFees + plan.fee,
-        lastSnapshotAt: Math.floor(Date.now() / 1000),
-      },
+  let committed = false;
+  try {
+    committed = await db.$transaction(async (tx) => {
+      if (await tx.orderIntent.findUnique({ where: { idempotencyKey } })) return false;
+      if (await isKillSwitchActive(tx)) return false;
+      const claimed = await tx.botConfig.updateMany({
+        where: {
+          id: cfgId,
+          status: "RUNNING",
+          positionQty: 0,
+          balanceQuote: cfg.balanceQuote,
+        },
+        data: {
+          balanceQuote: cfg.balanceQuote - plan.totalDebit,
+          positionQty: plan.qty,
+          avgEntry: plan.execPrice,
+          totalFees: cfg.totalFees + plan.fee,
+          lastSnapshotAt: Math.floor(Date.now() / 1000),
+        },
+      });
+      if (claimed.count !== 1) return false;
+      await persistPaperOrder(tx, {
+        botId: cfgId, symbol, side: "BUY", candleTime: Math.floor(candleTime / 1000),
+        idempotencyKey, qty: plan.qty, quote: plan.notional,
+        price: plan.execPrice, fee: plan.fee,
+      });
+      await tx.trade.create({
+        data: {
+          botId: cfgId,
+          symbol,
+          side: "BUY",
+          price: plan.execPrice,
+          qty: plan.qty,
+          quoteAmount: plan.notional,
+          fee: plan.fee,
+          pnl: null,
+          pnlPct: null,
+          reason,
+          equityAfter: cfg.balanceQuote - plan.totalDebit + plan.qty * plan.execPrice,
+          candleTime: Math.floor(candleTime / 1000),
+          regime: adaptive?.regime,
+          confidence: adaptive?.confidence,
+          expertId: adaptive?.expertId,
+          entryAtrPct: adaptive?.entryAtrPct,
+          entryDecisionId: adaptive?.decisionId,
+        },
+      });
+      return true;
     });
-    if (claimed.count !== 1) return false;
-    await tx.trade.create({
-      data: {
-        botId: cfgId,
-        symbol,
-        side: "BUY",
-        price: plan.execPrice,
-        qty: plan.qty,
-        quoteAmount: plan.notional,
-        fee: plan.fee,
-        pnl: null,
-        pnlPct: null,
-        reason,
-        equityAfter: cfg.balanceQuote - plan.totalDebit + plan.qty * plan.execPrice,
-        candleTime,
-        regime: adaptive?.regime,
-        confidence: adaptive?.confidence,
-        expertId: adaptive?.expertId,
-        entryAtrPct: adaptive?.entryAtrPct,
-        entryDecisionId: adaptive?.decisionId,
-      },
-    });
-    return true;
-  });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) return null;
+    throw error;
+  }
   if (!committed) return null;
   await logAudit("engine", "paper_buy", `${symbol} qty=${plan.qty.toFixed(6)} @${plan.execPrice.toFixed(2)} fee=${plan.fee.toFixed(2)}`);
   return { qty: plan.qty, price: plan.execPrice, fee: plan.fee };
@@ -306,29 +424,49 @@ async function executeSell(
   closedSinceEntry?: { t: number; h: number; l: number }[],
 ) {
   const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
-  if (!cfg || cfg.positionQty <= 0) return null;
-  const plan = planSell({
+  if (!cfg || cfg.positionQty <= 0 || candleTime == null || !Number.isSafeInteger(candleTime)) return null;
+  const idempotencyKey = createIdempotencyKey({ botId: cfgId, symbol: symbol.toUpperCase(), side: "SELL", candleTime });
+  let rules;
+  try {
+    rules = await getSymbolTradingRules(symbol);
+  } catch (error) {
+    await logAudit("execution", "exchange_filters_unavailable", String(error).slice(0, 300));
+    return null;
+  }
+  const rawPlan = planSell({
     qty: cfg.positionQty,
     price: livePrice,
     feeRate: cfg.feeRate,
     slippageRate: cfg.slippageRate,
   });
-  if (!plan.ok) return null;
+  if (!rawPlan.ok) return null;
+  const plan = applySpotRulesToSell(rawPlan, rules);
+  if (!plan.ok) {
+    await logAudit("execution", "sell_exchange_filter_rejected", plan.rejectReason ?? "SELL rejected by exchange filters");
+    return null;
+  }
+  const remainingQtyRaw = cfg.positionQty - plan.qty;
+  const remainingQty = remainingQtyRaw <= rules.stepSize * 1e-7 ? 0 : remainingQtyRaw;
+  if (remainingQty < 0 || !Number.isFinite(remainingQty)) return null;
 
   // اربط الإغلاق بسجل قرار الدخول الخاص بالمركز المفتوح، لا بآخر BUY في السجل.
   const openBuyTrade = await db.trade.findFirst({
     where: { botId: cfgId, side: "BUY" },
     orderBy: { createdAt: "desc" },
   });
+  const allocatedEntryFee = openBuyTrade && openBuyTrade.qty > 0
+    ? openBuyTrade.fee * (plan.qty / openBuyTrade.qty)
+    : 0;
   const accounting = calculateRoundTripPnl({
-    qty: cfg.positionQty,
+    qty: plan.qty,
     entryPrice: cfg.avgEntry,
-    entryFee: openBuyTrade?.fee ?? 0,
+    entryFee: allocatedEntryFee,
     exitNetProceeds: plan.netProceeds,
   });
   const pnl = accounting.netPnl;
   const pnlPct = accounting.pnlPct;
   const newBalance = cfg.balanceQuote + plan.netProceeds;
+  const positionClosed = remainingQty === 0;
   const entryDecision = openBuyTrade?.entryDecisionId
     ? await db.decisionLog.findUnique({ where: { id: openBuyTrade.entryDecisionId } })
     : null;
@@ -365,60 +503,72 @@ async function executeSell(
   }
 
   // إغلاق المركز وتسجيل البيع وتحديث المحفظة كوحدة ذرية؛ CAS يمنع إغلاق المركز مرتين.
-  const committed = await db.$transaction(async (tx) => {
-    // Re-read the emergency stop inside the atomic portfolio mutation.
-    if (await isKillSwitchActive(tx)) return false;
-    const claimed = await tx.botConfig.updateMany({
-      where: {
-        id: cfgId,
-        status: "RUNNING",
-        positionQty: cfg.positionQty,
-        avgEntry: cfg.avgEntry,
-        balanceQuote: cfg.balanceQuote,
-      },
-      data: {
-        balanceQuote: newBalance,
-        positionQty: 0,
-        avgEntry: 0,
-        realizedPnl: cfg.realizedPnl + pnl,
-        totalFees: cfg.totalFees + plan.fee,
-        lastSnapshotAt: Math.floor(Date.now() / 1000),
-      },
+  let committed = false;
+  try {
+    committed = await db.$transaction(async (tx) => {
+      if (await tx.orderIntent.findUnique({ where: { idempotencyKey } })) return false;
+      if (await isKillSwitchActive(tx)) return false;
+      const claimed = await tx.botConfig.updateMany({
+        where: {
+          id: cfgId,
+          status: "RUNNING",
+          positionQty: cfg.positionQty,
+          avgEntry: cfg.avgEntry,
+          balanceQuote: cfg.balanceQuote,
+        },
+        data: {
+          balanceQuote: newBalance,
+          positionQty: remainingQty,
+          avgEntry: positionClosed ? 0 : cfg.avgEntry,
+          realizedPnl: cfg.realizedPnl + pnl,
+          totalFees: cfg.totalFees + plan.fee,
+          lastSnapshotAt: Math.floor(Date.now() / 1000),
+        },
+      });
+      if (claimed.count !== 1) return false;
+      await persistPaperOrder(tx, {
+        botId: cfgId, symbol, side: "SELL", candleTime: Math.floor(candleTime / 1000),
+        idempotencyKey, qty: plan.qty, quote: plan.notional,
+        price: plan.execPrice, fee: plan.fee,
+      });
+      await tx.trade.create({
+        data: {
+          botId: cfgId,
+          symbol,
+          side: "SELL",
+          price: plan.execPrice,
+          qty: plan.qty,
+          quoteAmount: plan.notional,
+          fee: plan.fee,
+          pnl,
+          pnlPct,
+          reason,
+          equityAfter: newBalance + remainingQty * plan.execPrice,
+          candleTime: Math.floor(candleTime / 1000),
+          regime: entryRegime,
+          confidence: openBuyTrade?.confidence ?? entryDecision?.confidence,
+          expertId: entryExpert,
+          entryDecisionId: openBuyTrade?.entryDecisionId,
+          mfePct,
+          maePct,
+          isFinalExit: positionClosed,
+        },
+      });
+      return true;
     });
-    if (claimed.count !== 1) return false;
-    await tx.trade.create({
-      data: {
-        botId: cfgId,
-        symbol,
-        side: "SELL",
-        price: plan.execPrice,
-        qty: cfg.positionQty,
-        quoteAmount: plan.notional,
-        fee: plan.fee,
-        pnl,
-        pnlPct,
-        reason,
-        equityAfter: newBalance,
-        candleTime,
-        regime: entryRegime,
-        confidence: openBuyTrade?.confidence ?? entryDecision?.confidence,
-        expertId: entryExpert,
-        entryDecisionId: openBuyTrade?.entryDecisionId,
-        mfePct,
-        maePct,
-      },
-    });
-    return true;
-  });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) return null;
+    throw error;
+  }
   if (!committed) return null;
   await logAudit("engine", "paper_sell", `${symbol} pnl=${pnl.toFixed(2)} (${pnlPct.toFixed(2)}%)`);
 
   // التعلم من متجه OLR الأصلي فقط. السجلات القديمة التي لا تحتويه لا تُدرّب بميزات مخمّنة.
-  if (cfg.mode === "adaptive" && entryDecision && entryDecision.executed &&
+  if (positionClosed && cfg.mode === "adaptive" && entryDecision && entryDecision.executed &&
       entryRegime && entryOlrFeatures && entryVotes && entryWeights) {
     try {
       const samplesInRegime = await db.trade.count({
-        where: { botId: cfgId, side: "SELL", regime: entryRegime },
+        where: { botId: cfgId, side: "SELL", isFinalExit: true, regime: entryRegime },
       });
       await learnFromClosedTrade({
         botId: cfgId,
@@ -441,7 +591,7 @@ async function executeSell(
     }
   }
 
-  return { pnl, pnlPct, price: plan.execPrice, fee: plan.fee };
+  return { pnl, pnlPct, price: plan.execPrice, fee: plan.fee, remainingQty };
 }
 
 async function maybeSnapshot(cfgId: string) {
@@ -556,6 +706,23 @@ export async function botTick(): Promise<BotTickResult> {
         }
         const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
         const dayStartEquity=await getDailyEquityBaseline(cfg.id,equityNow,cfg.startedAt);
+        const openBuyForRisk = cfg.positionQty > 0
+          ? await db.trade.findFirst({
+              where: { botId: cfg.id, side: "BUY" },
+              orderBy: { createdAt: "desc" },
+              select: { fee: true, qty: true },
+            })
+          : null;
+        const remainingEntryFee = openBuyForRisk && openBuyForRisk.qty > 0
+          ? openBuyForRisk.fee * (cfg.positionQty / openBuyForRisk.qty)
+          : 0;
+        const validEntryPrice = Number.isFinite(cfg.avgEntry) && cfg.avgEntry > 0;
+        const positionCostBasis = cfg.positionQty > 0 && validEntryPrice
+          ? cfg.positionQty * cfg.avgEntry + remainingEntryFee
+          : cfg.positionQty > 0 ? Number.NaN : 0;
+        const positionUnrealizedPnl = cfg.positionQty > 0 && validEntryPrice
+          ? cfg.positionQty * (priceNow - cfg.avgEntry) - remainingEntryFee
+          : cfg.positionQty > 0 ? Number.NaN : 0;
         const risk = await assessRisk({
           botId: cfg.id,
           interval,
@@ -564,10 +731,58 @@ export async function botTick(): Promise<BotTickResult> {
           balanceQuote: cfg.balanceQuote,
           positionQty: cfg.positionQty,
           equity: equityNow,
-          dailyPnlToday:equityNow-dayStartEquity,
-          dailyStartEquity:dayStartEquity,
+          dailyPnlToday: equityNow - dayStartEquity,
+          dailyStartEquity: dayStartEquity,
           peakEquity: await peakEquity(cfg.id, equityNow),
+          positionUnrealizedPnl,
+          positionCostBasis,
         });
+
+        const forcedExitRequired = risk.positionLossBreached || risk.dailyLossBreached || risk.drawdownBreached;
+        if (forcedExitRequired && cfg.positionQty > 0 && !risk.killSwitch && !risk.balanceInvalid) {
+          const exitKey = createIdempotencyKey({
+            botId: cfg.id, symbol: cfg.symbol.toUpperCase(), side: "SELL", candleTime: lastClosed.t,
+          });
+          const priorExit = await db.orderIntent.findUnique({ where: { idempotencyKey: exitKey } });
+          if (!priorExit) {
+            const sinceEntry = closed.filter((c) => c.t > (cfg.lastCandleTime ?? 0) * 1000);
+            const exitReason = risk.positionLossBreached
+              ? "وقف خسارة المركز: تجاوز الحد الصافي 3%"
+              : "خروج وقائي: تجاوز حد الخسارة اليومية أو التراجع";
+            const forcedExit = await executeSell(cfg.id, cfg.symbol, priceNow, exitReason, lastClosed.t, sinceEntry);
+            if (!forcedExit) {
+              await db.botConfig.update({
+                where: { id: cfg.id },
+                data: { status: "STOPPED", startedAt: null },
+              });
+              await logAudit("risk", "forced_exit_failed", risk.detailsAr.join(" | "));
+              actions.push("تعذر تنفيذ الخروج الوقائي؛ أوقف الروبوت لمنع أي دخول جديد");
+              return toState(BOT_ID, actions);
+            }
+            await db.botConfig.update({
+              where: { id: cfg.id },
+              data: { lastCandleTime: Math.floor(lastClosed.t / 1000) },
+            });
+            actions.push(`خروج وقائي بسعر ${forcedExit.price.toFixed(2)}$؛ المتبقي ${forcedExit.remainingQty.toFixed(8)}`);
+            if (forcedExit.remainingQty === 0 && (risk.dailyLossBreached || risk.drawdownBreached)) {
+              await db.botConfig.update({
+                where: { id: cfg.id },
+                data: { status: "STOPPED", startedAt: null },
+              });
+              await logAudit("risk", "auto_suspend_after_liquidation", risk.detailsAr.join(" | "));
+            }
+            await maybeSnapshot(cfg.id);
+            return toState(BOT_ID, actions);
+          }
+          // One SELL intent per symbol/side/closed candle. Retry residual quantity on the next candle.
+          await db.botConfig.update({
+            where: { id: cfg.id },
+            data: { lastCandleTime: Math.floor(lastClosed.t / 1000) },
+          });
+          actions.push("تم تسجيل خروج وقائي لهذه الشمعة؛ ستتم مراجعة الكمية المتبقية مع الشمعة التالية");
+          return toState(BOT_ID, actions);
+        }
+
         if (anyCriticalFlag(risk)) {
           await db.botConfig.update({ where: { id: cfg.id }, data: { status: "STOPPED", startedAt: null } });
           await logAudit("risk", "auto_suspend", risk.detailsAr.join(" | "));

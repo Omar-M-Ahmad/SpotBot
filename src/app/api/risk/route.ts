@@ -30,6 +30,23 @@ export async function GET(req: NextRequest) {
       const baselineRow = await db.systemState.findUnique({ where: { id: baselineId } });
       const storedBaseline = Number(baselineRow?.value);
       const dayStartEquity = Number.isFinite(storedBaseline) && storedBaseline > 0 ? storedBaseline : equity;
+      const openBuyTrade = cfg && (cfg.positionQty ?? 0) > 0
+        ? await db.trade.findFirst({
+            where: { botId: "main", side: "BUY" },
+            orderBy: { createdAt: "desc" },
+            select: { fee: true, qty: true },
+          })
+        : null;
+      const remainingEntryFee = openBuyTrade && openBuyTrade.qty > 0
+        ? openBuyTrade.fee * ((cfg?.positionQty ?? 0) / openBuyTrade.qty)
+        : 0;
+      const validEntryPrice = Number.isFinite(cfg?.avgEntry) && (cfg?.avgEntry ?? 0) > 0;
+      const positionCostBasis = (cfg?.positionQty ?? 0) > 0 && validEntryPrice
+        ? (cfg?.positionQty ?? 0) * (cfg?.avgEntry ?? 0) + remainingEntryFee
+        : (cfg?.positionQty ?? 0) > 0 ? Number.NaN : 0;
+      const positionUnrealizedPnl = (cfg?.positionQty ?? 0) > 0 && validEntryPrice
+        ? (cfg?.positionQty ?? 0) * (price - (cfg?.avgEntry ?? 0)) - remainingEntryFee
+        : (cfg?.positionQty ?? 0) > 0 ? Number.NaN : 0;
       const peak = await db.equitySnapshot.findFirst({
         where: { botId: "main" },
         orderBy: { equity: "desc" },
@@ -45,6 +62,8 @@ export async function GET(req: NextRequest) {
         dailyPnlToday: equity - dayStartEquity,
         dailyStartEquity: dayStartEquity,
         peakEquity: Math.max(peak?.equity ?? 0, equity),
+        positionUnrealizedPnl,
+        positionCostBasis,
       });
     } catch {
       flags = null;

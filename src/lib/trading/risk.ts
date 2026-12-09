@@ -12,6 +12,7 @@ export const RISK_LIMITS = {
   maxDrawdownPct: 20,
   staleCandleMultiplier: 3,
   maxSinglePositionPct: 25,
+  maxPositionLossPct: 3,
 } as const;
 
 export interface RiskFlags {
@@ -19,6 +20,7 @@ export interface RiskFlags {
   staleData: boolean;
   dailyLossBreached: boolean;
   drawdownBreached: boolean;
+  positionLossBreached: boolean;
   balanceInvalid: boolean;
   detailsAr: string[];
 }
@@ -35,6 +37,8 @@ export interface RiskContextInput {
   dailyPnlToday: number;
   dailyStartEquity: number;
   peakEquity: number;
+  positionUnrealizedPnl: number;
+  positionCostBasis: number;
 }
 
 const INTERVAL_MS: Record<Interval, number> = {
@@ -70,6 +74,7 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
     staleData: false,
     dailyLossBreached: false,
     drawdownBreached: false,
+    positionLossBreached: false,
     balanceInvalid: false,
     detailsAr,
   };
@@ -91,6 +96,9 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
   requireFinite("صافي ربح/خسارة اليوم", input.dailyPnlToday, () => true);
   requireFinite("قيمة المحفظة عند بداية اليوم", input.dailyStartEquity, n => n>0);
   requireFinite("قمة قيمة المحفظة", input.peakEquity, (n) => n >= 0);
+  requireFinite("صافي الربح/الخسارة العائم للمركز", input.positionUnrealizedPnl, () => true);
+  requireFinite("تكلفة المركز", input.positionCostBasis, (n) => n >= 0);
+  if (input.positionQty > 0 && input.positionCostBasis <= 0) invalidFields.push("تكلفة مركز مفتوح");
   requireFinite("وقت آخر شمعة مغلقة", input.lastClosedCandleTime, (n) => n >= 0);
   requireFinite("وقت الخادم", now, (n) => n >= 0);
 
@@ -124,7 +132,16 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
     if(input.dailyPnlToday<=-dailyLossLimit){flags.dailyLossBreached=true;detailsAr.push(`صافي خسارة اليوم ${input.dailyPnlToday.toFixed(2)}$ تجاوز الحد (${RISK_LIMITS.maxDailyLossPct}% من قيمة المحفظة عند بداية اليوم)`);}
   }
 
-  // 5) احتساب التراجع حتى عند وصول equity إلى صفر (تراجع 100%).
+  // 5) وقف خسارة للمركز المفتوح محسوب على صافي القيمة العائمة بعد رسوم الدخول.
+  if (input.positionCostBasis > 0 && Number.isFinite(input.positionUnrealizedPnl)) {
+    const positionLossLimit = input.positionCostBasis * (RISK_LIMITS.maxPositionLossPct / 100);
+    if (input.positionUnrealizedPnl <= -positionLossLimit) {
+      flags.positionLossBreached = true;
+      detailsAr.push(`خسارة المركز المفتوح تجاوزت ${RISK_LIMITS.maxPositionLossPct}% من تكلفة الدخول؛ يلزم خروج وقائي`);
+    }
+  }
+
+  // 6) احتساب التراجع حتى عند وصول equity إلى صفر (تراجع 100%).
   if (Number.isFinite(input.peakEquity) && input.peakEquity > 0 &&
       Number.isFinite(input.equity) && input.equity >= 0) {
     const ddPct = ((input.peakEquity - input.equity) / input.peakEquity) * 100;
@@ -139,5 +156,5 @@ export async function assessRisk(input: RiskContextInput): Promise<RiskFlags> {
 
 /** هل أي من الأعلام الحرجة مفعّل؟ */
 export function anyCriticalFlag(flags: RiskFlags): boolean {
-  return flags.killSwitch || flags.staleData || flags.dailyLossBreached || flags.drawdownBreached || flags.balanceInvalid;
+  return flags.killSwitch || flags.staleData || flags.dailyLossBreached || flags.drawdownBreached || flags.positionLossBreached || flags.balanceInvalid;
 }

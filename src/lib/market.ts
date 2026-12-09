@@ -90,6 +90,68 @@ interface RawTicker24h {
   quoteVolume: string;
 }
 
+
+export interface SymbolTradingRules {
+  symbol: string;
+  tickSize: number;
+  stepSize: number;
+  minQty: number;
+  maxQty: number;
+  minNotional: number;
+  maxNotional: number;
+}
+
+interface ExchangeInfoFilter {
+  filterType: string;
+  tickSize?: string;
+  stepSize?: string;
+  minQty?: string;
+  maxQty?: string;
+  minNotional?: string;
+  maxNotional?: string;
+  applyToMarket?: boolean;
+  applyMinToMarket?: boolean;
+  applyMaxToMarket?: boolean;
+}
+
+interface ExchangeInfoSymbol {
+  symbol: string;
+  status: string;
+  isSpotTradingAllowed?: boolean;
+  filters: ExchangeInfoFilter[];
+}
+
+/** Fetch current Binance Spot filters; no guessed exchange increments are used. */
+export async function getSymbolTradingRules(symbol: string): Promise<SymbolTradingRules> {
+  const normalized = symbol.toUpperCase();
+  const response = await binanceGet<{ symbols: ExchangeInfoSymbol[] }>(
+    `/api/v3/exchangeInfo?symbol=${encodeURIComponent(normalized)}`,
+    60 * 60_000,
+  );
+  const entry = response.symbols.find((item) => item.symbol === normalized);
+  if (!entry || entry.status !== "TRADING" || entry.isSpotTradingAllowed === false) {
+    throw new Error(`Binance Spot symbol is not tradable: ${normalized}`);
+  }
+  const price = entry.filters.find((item) => item.filterType === "PRICE_FILTER");
+  const marketLot = entry.filters.find((item) => item.filterType === "MARKET_LOT_SIZE");
+  const lot = entry.filters.find((item) => item.filterType === "LOT_SIZE");
+  const notional = entry.filters.find((item) => item.filterType === "NOTIONAL" || item.filterType === "MIN_NOTIONAL");
+  const stepSource = marketLot && Number(marketLot.stepSize) > 0 ? marketLot : lot;
+  const tickSize = Number(price?.tickSize);
+  const stepSize = Number(stepSource?.stepSize);
+  const minQty = Number(stepSource?.minQty);
+  const maxQty = Number(stepSource?.maxQty);
+  const minAppliesToMarket = notional?.applyMinToMarket ?? notional?.applyToMarket ?? true;
+  const maxAppliesToMarket = notional?.applyMaxToMarket ?? true;
+  const minNotional = minAppliesToMarket ? Number(notional?.minNotional ?? 0) : 0;
+  const maxNotional = maxAppliesToMarket ? Number(notional?.maxNotional ?? 0) : 0;
+  if (![tickSize, stepSize, minQty, maxQty, minNotional, maxNotional].every(Number.isFinite) ||
+      tickSize <= 0 || stepSize <= 0 || minQty < 0 || maxQty <= 0 || minNotional < 0 || maxNotional < 0) {
+    throw new Error(`Binance returned invalid trading filters for ${normalized}`);
+  }
+  return { symbol: normalized, tickSize, stepSize, minQty, maxQty, minNotional, maxNotional };
+}
+
 /** ملخصات 24 ساعة حقيقية لعدة رموز */
 export async function getTickers(symbols: string[]): Promise<Ticker24h[]> {
   const q = encodeURIComponent(JSON.stringify(symbols.map((s) => s.toUpperCase())));
