@@ -1,5 +1,5 @@
 import {
-  buildSniperFeatures, classifySession, runSniperBacktest, validateCandles,
+  buildSniperFeatures, classifySession, runSniperBacktest, validateCandles, DEFAULT_SNIPER_CONFIG,
 } from "../src/lib/research/sniper/engine";
 import type { Candle } from "../src/lib/types";
 
@@ -44,7 +44,14 @@ const alignedIndex=100;
 const sameBucket=Math.floor(data[alignedIndex].t/14_400_000)===Math.floor(data[alignedIndex+1].t/14_400_000);
 check("MTF timeframe bucket fixture",sameBucket,"adjacent hourly candles share a 4h bucket");
 check("MTF only uses completed 4h buckets",features[alignedIndex].htfEma9===features[alignedIndex+1].htfEma9,"HTF state remains fixed inside an unfinished 4h bucket");
-const winterOverlap=Date.UTC(2026,0,5,14,30);
+
+const orbStart=Date.UTC(2024,0,8,14,0);
+const orbFixture:Candle[]=Array.from({length:100},(_,i)=>({t:orbStart+i*900_000,o:100,h:101+i*0.001,l:99,c:100,v:1000}));
+orbFixture[7]={...orbFixture[7],o:100,h:103,l:99.5,c:102};
+const orbFeatures=buildSniperFeatures(orbFixture,{...DEFAULT_SNIPER_CONFIG,candleMinutes:15});
+check("15m ORB builds after the full 09:30–10:30 NY window",orbFeatures[6].orbReady,"ORB ready from 10:30 New York local time");
+check("15m ORB breakout is surfaced as a confluence factor",orbFeatures[7].factors.orbBreakout,"close above completed opening-range high");
+\nconst winterOverlap=Date.UTC(2026,0,5,14,30);
 const summerOverlap=Date.UTC(2026,6,6,13,30);
 check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
 check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
