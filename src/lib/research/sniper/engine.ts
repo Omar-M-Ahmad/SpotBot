@@ -25,7 +25,7 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   minFvgAtr: 0.08, volumeLookback: 20, minVolumeRatio: 1.15,
   scoreThreshold: 4, stopAtrBuffer: 0.2, rewardRisk: 2,
   feeRate: 0.001, slippageRate: 0.0005, initialCapital: 10_000,
-  orderFraction: 0.95, candleMinutes: 60, useSessionFilter: false,
+  orderFraction: 0.2, riskFraction: 0.01, candleMinutes: 60, useSessionFilter: false,
   blackoutWindows: [],
 };
 export interface StructureState {
@@ -256,7 +256,7 @@ function inBlackout(t:number,windows:Array<{start:number;end:number}>):boolean {
 export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConfig>={}):SniperBacktest {
   const cfg={...DEFAULT_SNIPER_CONFIG,...overrides};
   validateCandles(candles);
-  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.riskFraction>0&&cfg.riskFraction<=0.05&&cfg.rewardRisk>0)) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
+  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.riskFraction>0&&cfg.riskFraction<=0.05&&cfg.rewardRisk>0&&cfg.scoreThreshold>=1&&cfg.scoreThreshold<=6&&cfg.pivotLeft>=1&&cfg.pivotRight>=1&&cfg.volumeLookback>=1&&cfg.candleMinutes>0&&cfg.blackoutWindows.every(w=>Number.isFinite(w.start)&&Number.isFinite(w.end)&&w.start<=w.end))) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
   const features=buildSniperFeatures(candles,cfg);
   let cash=cfg.initialCapital,qty=0,entry=0,stop=0,target=0,entryTime=0,entryIndex=0,totalFees=0;
   let maxEquity=cash,maxDd=0,exposureBars=0,rejectedByNews=0,rejectedBySession=0,buySignals=0;
@@ -317,6 +317,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:candles.length-1-entryIndex,exitReason:"end"});
     qty=0;
   }
+  maxDd=Math.max(maxDd,(maxEquity-cash)/maxEquity*100);
   const finalEquity=cash,net=finalEquity-cfg.initialCapital;
   const wins=trades.filter(t=>t.netPnl>0),losses=trades.filter(t=>t.netPnl<=0);
   const grossWin=wins.reduce((s,t)=>s+t.netPnl,0),grossLoss=-losses.reduce((s,t)=>s+t.netPnl,0);
