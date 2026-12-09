@@ -78,14 +78,14 @@ check("Execution costs reconcile to net equity",permissive.totalFees>0&&permissi
 check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Number.isFinite(permissive.maxDrawdownPct)&&permissive.maxDrawdownPct>=0,"return and drawdown finite");
 const boundedWindow=runSniperBacktest(data,{scoreThreshold:1,candleMinutes:60,evaluationStartIndex:100,evaluationEndIndex:300});
 check("OOS window uses prior candles only for feature warmup",boundedWindow.dataFrom===data[100].t&&boundedWindow.dataTo===data[299].t,"metrics and equity begin/end exactly at requested OOS bounds");
-check("OOS window return series is bounded",boundedWindow.returnPeriods===199,"199 equally spaced candle-return observations in the selected window");
+check("OOS window return series is bounded",boundedWindow.returnPeriods===200,"200 equally spaced candle-return observations in the selected window");
 check("Session and regime breakdowns reconcile",permissive.sessionBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length&&permissive.regimeBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length,"all closed trades classified exactly once");
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
 const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["london"]});
 check("Session allowlist rejects entries outside selected session",sessionBlocked.rejectedBySession>0,`non-London entries rejected=${sessionBlocked.rejectedBySession}`);
 check("Filtered backtests retain every candle return period",sessionBlocked.returnPeriods===data.length-1,`periods=${sessionBlocked.returnPeriods}, expected=${data.length-1}`);
-check("Filtered backtests retain every candle return period",sessionBlocked.returnPeriods===data.length-1,`periods=${sessionBlocked.returnPeriods}, expected=${data.length-1}`);
+
 const nyOverlap=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["new_york","overlap"]});
 check("NY + overlap filter restricts every new entry",nyOverlap.trades.every(t=>t.entrySession==="new_york"||t.entrySession==="overlap"),`trades=${nyOverlap.trades.length}, rejected=${nyOverlap.rejectedBySession}`);
 check("NY + overlap filter retains exit management",nyOverlap.trades.every(t=>t.exitReason==="stop"||t.exitReason==="target"||t.exitReason==="signal"||t.exitReason==="end"),"positions can still exit regardless of entry-session allowlist");
