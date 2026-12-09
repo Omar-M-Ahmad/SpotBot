@@ -11,7 +11,7 @@ export const RISK_LIMITS = {
   maxDailyLossPct: 5,
   maxDrawdownPct: 20,
   staleCandleMultiplier: 3,
-  maxSinglePositionPct: 100,
+  maxSinglePositionPct: 25,
 } as const;
 
 export interface RiskFlags {

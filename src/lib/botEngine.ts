@@ -12,6 +12,7 @@ import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./mar
 import { defaultParams, getStrategy } from "./strategies";
 import { planBuy, planSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
 import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
+import { evaluateSpotBuyGuard } from "./trading/executionGuard";
 import { createPrismaLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
 import { logAudit } from "./security/guard";
@@ -199,6 +200,19 @@ async function executeBuy(
 ) {
   const cfg = await db.botConfig.findUnique({ where: { id: cfgId } });
   if (!cfg || cfg.positionQty > 0) return null;
+  const equityNow = cfg.balanceQuote + cfg.positionQty * livePrice;
+  const exposureGate = evaluateSpotBuyGuard({
+    cash: cfg.balanceQuote,
+    equity: equityNow,
+    requestedQuote: Math.min(cfg.quoteOrderUsd, cfg.balanceQuote),
+    feeRate: cfg.feeRate,
+    positionQty: cfg.positionQty,
+    positionValue: cfg.positionQty * livePrice,
+  });
+  if (!exposureGate.allowed) {
+    await logAudit("risk", "buy_exposure_rejected", exposureGate.reason ?? "Spot buy rejected by exposure guard");
+    return null;
+  }
   // الرياضيات المصححة: الرسوم تُدفع من داخل الميزانية — totalDebit ≤ cash مضمون رياضياً
   const plan = planBuy({
     cash: cfg.balanceQuote,
