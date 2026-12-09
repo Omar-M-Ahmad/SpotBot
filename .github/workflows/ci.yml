@@ -52,6 +52,8 @@ jobs:
         run: pnpm test:security
       - name: Research and walk-forward regression tests
         run: pnpm test:research
+      - name: Sniper V12 integrated feature and backtest regression tests
+        run: pnpm test:sniper
       - name: Risk engine regression tests
         run: pnpm test:risk
       - name: Pre-trade execution guard tests
