@@ -67,6 +67,16 @@ function parseCandles(csv: string): Candle[] {
   return candles;
 }
 
+function aggregateReturnsPct(returnsPct: number[], barsPerPeriod: number): number[] {
+  const aggregated: number[] = [];
+  for (let start = 0; start < returnsPct.length; start += barsPerPeriod) {
+    const factor = returnsPct.slice(start, start + barsPerPeriod)
+      .reduce((equity, value) => equity * (1 + value / 100), 1);
+    aggregated.push((factor - 1) * 100);
+  }
+  return aggregated;
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   if (!args.input) {
@@ -137,14 +147,15 @@ async function main(): Promise<void> {
     return row;
   });
   const pbo = calculatePboCscv(candidateReturns);
+  const dailyReturnsPct = aggregateReturnsPct(holdout.periodReturnsPct, 24);
   const dsr = calculateDeflatedSharpeRatio(
-    holdout.periodReturnsPct.map((value) => value / 100),
+    dailyReturnsPct.map((value) => value / 100),
     Math.max(1, search.trialsEvaluated),
     0,
   );
   const bootstrap = blockBootstrapMeanConfidenceInterval(
-    holdout.periodReturnsPct,
-    { blockLength: 24, replications: 2_000, seed },
+    dailyReturnsPct,
+    { blockLength: 3, replications: 2_000, seed },
   );
 
   const report = {
@@ -181,9 +192,9 @@ async function main(): Promise<void> {
       classification: "NOT_PRISTINE: this historical dataset and its aggregate results were inspected in prior research. Do not treat this as a confirmatory final test.",
       selectedStrategy: {
         genomeId: selected.id, predicateCount: countGenomePredicates(selected),
-        metrics: holdout.metrics, periodObservations: holdout.periodReturnsPct.length,
+        metrics: holdout.metrics, periodObservations: dailyReturnsPct.length, period: "24-candle compounded daily returns",
         dsr,
-        hourlyBlockBootstrapMeanReturnPct: bootstrap,
+        threeDayBlockBootstrapMeanDailyReturnPct: bootstrap,
       },
       sameGenomeWithoutPatienceControl: {
         metrics: noPatienceControl.metrics,
@@ -204,10 +215,12 @@ async function main(): Promise<void> {
   await writeFile(output, JSON.stringify(report, null, 2) + "\n", "utf8");
   console.log(`Statistical research complete: ${candles.length} candles; development=${development.length}; diagnostic holdout=${candles.length - holdoutStart}`);
   console.log(`PBO (conditional finalist pool): ${(pbo.pbo * 100).toFixed(2)}% across ${pbo.splits} CSCV splits`);
-  console.log(`DSR probability: ${(dsr.deflatedSharpeRatio * 100).toFixed(2)}%; trials=${dsr.trials}; observations=${dsr.observations}`);
+  console.log(`DSR probability (daily returns): ${(dsr.deflatedSharpeRatio * 100).toFixed(2)}%; trials=${dsr.trials}; daily observations=${dsr.observations}`);
   console.log(`Diagnostic holdout return: ${holdout.metrics.returnPct.toFixed(3)}%; trades=${holdout.metrics.trades}; max DD=${holdout.metrics.maxDrawdownPct.toFixed(3)}%`);
-  console.log(`Hourly block-bootstrap mean return CI: [${bootstrap.lower95.toFixed(6)}%, ${bootstrap.upper95.toFixed(6)}%]`);
+  console.log(`Daily mean-return CI (3-day blocks): [${bootstrap.lower95.toFixed(6)}%, ${bootstrap.upper95.toFixed(6)}%]`);
   console.log(`Patience profile: hold ${minHoldCandles} candles; cooldown ${cooldownCandles} candles`);
+  console.log(`Same genome without patience: return=${noPatienceControl.metrics.returnPct.toFixed(3)}%, trades=${noPatienceControl.metrics.trades}, max DD=${noPatienceControl.metrics.maxDrawdownPct.toFixed(3)}%`);
+  console.log(`Selected genome complexity: ${countGenomePredicates(selected)} predicates; training trades=${search.bestBacktest.metrics.trades}`);
   console.log("Final untouched holdout: NOT AVAILABLE — requires future data beyond the inspected historical sample.");
   console.log(`Report: ${output}`);
 }
