@@ -82,6 +82,7 @@ check("High-impact news blackout blocks new entries",newsBlocked.trades.length==
 const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["london"]});
 check("Session allowlist rejects entries outside selected session",sessionBlocked.rejectedBySession>0,`non-London entries rejected=${sessionBlocked.rejectedBySession}`);
 check("Filtered backtests retain every candle return period",sessionBlocked.returnPeriods===data.length-1,`periods=${sessionBlocked.returnPeriods}, expected=${data.length-1}`);
+check("Filtered backtests retain every candle return period",sessionBlocked.returnPeriods===data.length-1,`periods=${sessionBlocked.returnPeriods}, expected=${data.length-1}`);
 const nyOverlap=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["new_york","overlap"]});
 check("NY + overlap filter restricts every new entry",nyOverlap.trades.every(t=>t.entrySession==="new_york"||t.entrySession==="overlap"),`trades=${nyOverlap.trades.length}, rejected=${nyOverlap.rejectedBySession}`);
 check("NY + overlap filter retains exit management",nyOverlap.trades.every(t=>t.exitReason==="stop"||t.exitReason==="target"||t.exitReason==="signal"||t.exitReason==="end"),"positions can still exit regardless of entry-session allowlist");
