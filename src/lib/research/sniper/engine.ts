@@ -15,6 +15,7 @@ export interface SniperConfig {
   slippageRate: number;
   initialCapital: number;
   orderFraction: number;
+  riskFraction: number;
   candleMinutes: number;
   useSessionFilter: boolean;
   blackoutWindows: Array<{ start: number; end: number }>;
@@ -52,6 +53,9 @@ export interface SniperFeature {
   fvg: FvgState;
   estimatedDelta: number;
   estimatedCvd: number;
+  estimatedCvdBullishDivergence: boolean;
+  estimatedCvdBearishDivergence: boolean;
+  priceRejectionProxy: boolean;
   vwap: number | null;
   ema20: number | null;
   ema50: number | null;
@@ -158,17 +162,21 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   }
   const htfKeys=[...htfBuckets.keys()].sort((a,b)=>a-b);
   const htfEma=new Map<number,number>();
-  let htfValue:number|null=null, htfCount=0;
+  let htfValue:number|null=null, htfCount=0, htfSeed=0;
   for(const key of htfKeys){
     const close=htfBuckets.get(key)!.c;
-    if(htfValue===null){htfValue=close;htfCount=1;}
-    else {htfValue=close*(2/10)+htfValue*(8/10);htfCount++;}
-    if(htfCount>=9) htfEma.set(key,htfValue);
+    htfCount++;
+    if(htfCount<=9){htfSeed+=close;if(htfCount===9){htfValue=htfSeed/9;htfEma.set(key,htfValue);}}
+    else {htfValue=close*(2/10)+htfValue!*(8/10);htfEma.set(key,htfValue);}
   }
   const out:SniperFeature[]=[];
   let lastHigh:number|null=null,lastLow:number|null=null,prevHigh:number|null=null,prevLow:number|null=null;
   let direction:-1|0|1=0,cvd=0,pv=0,pv2=0,utcDay=-1;
   let activeBullMid:number|null=null,activeBearMid:number|null=null;
+  let bullFvgCreatedAt=-1,bearFvgCreatedAt=-1;
+  const cvdHistory:number[]=[];
+  let priorPivotLowPrice:number|null=null,priorPivotLowCvd:number|null=null;
+  let priorPivotHighPrice:number|null=null,priorPivotHighCvd:number|null=null;
   let nyDate="",orbHigh:number|null=null,orbLow:number|null=null,orbReady=false;
   for(let i=0;i<data.length;i++){
     const c=data[i],atr=atrAt(data,i);
@@ -176,17 +184,23 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     if(day!==utcDay){cvd=0;pv=0;pv2=0;vol=0;utcDay=day;}
     const spread=c.h-c.l;
     const estimatedDelta=spread>0 ? c.v*((2*c.c-c.h-c.l)/spread) : 0;
-    cvd+=estimatedDelta;
+    cvd+=estimatedDelta; cvdHistory.push(cvd);
     pv+=((c.h+c.l+c.c)/3)*c.v; pv2+=c.v;
     const vwap=pv2>0?pv/pv2:null;
     const pivotIndex=i-cfg.pivotRight;
-    let bos=false,choch=false;
+    let bos=false,choch=false,cvdBullDiv=false,cvdBearDiv=false;
     if(pivotIndex>=cfg.pivotLeft && pivotIndex+cfg.pivotRight===i){
       if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,true)){
         prevHigh=lastHigh;lastHigh=data[pivotIndex].h;
+        const pivotCvd=cvdHistory[pivotIndex];
+        cvdBearDiv=priorPivotHighPrice!==null&&priorPivotHighCvd!==null&&lastHigh>priorPivotHighPrice&&pivotCvd<priorPivotHighCvd;
+        priorPivotHighPrice=lastHigh;priorPivotHighCvd=pivotCvd;
       }
       if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,false)){
         prevLow=lastLow;lastLow=data[pivotIndex].l;
+        const pivotCvd=cvdHistory[pivotIndex];
+        cvdBullDiv=priorPivotLowPrice!==null&&priorPivotLowCvd!==null&&lastLow<priorPivotLowPrice&&pivotCvd>priorPivotLowCvd;
+        priorPivotLowPrice=lastLow;priorPivotLowCvd=pivotCvd;
       }
     }
     if(lastHigh!==null && c.c>lastHigh && data[i-1]?.c<=lastHigh){
@@ -206,10 +220,10 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
       const volOk=avgVol>0&&data[i-1].v/avgVol>=cfg.minVolumeRatio;
       bullishFvg=gapUp>=atr*cfg.minFvgAtr&&volOk;
       bearishFvg=gapDown>=atr*cfg.minFvgAtr&&volOk;
-      if(bullishFvg) activeBullMid=(c.l+data[i-2].h)/2;
-      if(bearishFvg) activeBearMid=(data[i-2].l+c.h)/2;
-      if(activeBullMid!==null&&c.l<=activeBullMid) activeBullMid=null;
-      if(activeBearMid!==null&&c.h>=activeBearMid) activeBearMid=null;
+      if(bullishFvg){activeBullMid=(c.l+data[i-2].h)/2;bullFvgCreatedAt=i;}
+      if(bearishFvg){activeBearMid=(data[i-2].l+c.h)/2;bearFvgCreatedAt=i;}
+      if(activeBullMid!==null&&i>bullFvgCreatedAt&&c.l<=activeBullMid) activeBullMid=null;
+      if(activeBearMid!==null&&i>bearFvgCreatedAt&&c.h>=activeBearMid) activeBearMid=null;
     }
     const session=classifySession(c.t);
     const ny=localClock(c.t,"America/New_York");
@@ -226,12 +240,13 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     const liquiditySweep=sweptLow;
     const bullishFvgActive=activeBullMid!==null;
     const positiveEstimatedDelta=estimatedDelta>0&&cvd>0;
+    const priceRejectionProxy=sweptLow&&c.c>c.o;
     const valueAndMtf=vwap!==null&&c.c>vwap&&ema20[i]!==null&&ema50[i]!==null&&ema20[i]!>ema50[i]!&&htf!==null&&c.c>htf;
     const orbBreakout=orbReady&&orbHigh!==null&&c.c>orbHigh;
-    const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta,valueAndMtf,orbBreakout};
+    const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta:positiveEstimatedDelta||cvdBullDiv,valueAndMtf,orbBreakout};
     const score=Object.values(factors).filter(Boolean).length;
     const signal=score>=cfg.scoreThreshold?"BUY":direction===-1&&sweptHigh?"SELL":null;
-    out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
+    out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,estimatedCvdBullishDivergence:cvdBullDiv,estimatedCvdBearishDivergence:cvdBearDiv,priceRejectionProxy,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
   }
   return out;
 }
@@ -241,7 +256,7 @@ function inBlackout(t:number,windows:Array<{start:number;end:number}>):boolean {
 export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConfig>={}):SniperBacktest {
   const cfg={...DEFAULT_SNIPER_CONFIG,...overrides};
   validateCandles(candles);
-  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.rewardRisk>0)) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
+  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.riskFraction>0&&cfg.riskFraction<=0.05&&cfg.rewardRisk>0)) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
   const features=buildSniperFeatures(candles,cfg);
   let cash=cfg.initialCapital,qty=0,entry=0,stop=0,target=0,entryTime=0,entryIndex=0,totalFees=0;
   let maxEquity=cash,maxDd=0,exposureBars=0,rejectedByNews=0,rejectedBySession=0,buySignals=0;
@@ -275,14 +290,16 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
       if(inBlackout(c.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
       if(cfg.useSessionFilter&&(f.session==="off")){rejectedBySession++;continue;}
       const fill=c.o*(1+cfg.slippageRate);
-      const budget=Math.min(cash,cash*cfg.orderFraction);
-      const buyQty=budget/(fill*(1+cfg.feeRate));
-      if(buyQty>0&&f.structure.confirmedPivotLow!==null){
-        const atr=atrAt(candles,i-1);
-        if(atr===null) continue;
-        const candidateStop=Math.min(f.structure.confirmedPivotLow,c.l)-atr*cfg.stopAtrBuffer;
-        const risk=fill-candidateStop;
-        if(risk<=0) continue;
+      if(f.structure.confirmedPivotLow===null) continue;
+      const atr=atrAt(candles,i-1);
+      if(atr===null) continue;
+      const candidateStop=Math.min(f.structure.confirmedPivotLow,c.l)-atr*cfg.stopAtrBuffer;
+      const risk=fill-candidateStop;
+      if(risk<=0) continue;
+      const maxAllocationQty=(cash*cfg.orderFraction)/(fill*(1+cfg.feeRate));
+      const riskBudgetQty=(cash*cfg.riskFraction)/risk;
+      const buyQty=Math.min(maxAllocationQty,riskBudgetQty);
+      if(buyQty>0){
         const spend=buyQty*fill,fee=spend*cfg.feeRate;
         cash-=spend+fee;totalFees+=fee;qty=buyQty;entry=fill;stop=candidateStop;target=fill+risk*cfg.rewardRisk;entryTime=c.t;entryIndex=i;
       }
@@ -306,5 +323,5 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
   const mean=equityReturns.reduce((s,x)=>s+x,0)/Math.max(1,equityReturns.length);
   const variance=equityReturns.reduce((s,x)=>s+(x-mean)**2,0)/Math.max(1,equityReturns.length-1);
   const sharpe=variance>0?mean/Math.sqrt(variance)*Math.sqrt(365*24*60/cfg.candleMinutes):null;
-  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta is a candle-shape proxy, not aggressor-side order flow.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
+  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta/CVD and divergence are candle-shape proxies, not aggressor-side order flow.", "Position sizing uses 1% equity risk per trade, capped at 20% notional allocation.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.", "FVG midpoint mitigation is evaluated only after the gap-creation candle closes.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
 }
