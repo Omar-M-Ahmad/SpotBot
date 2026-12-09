@@ -26,7 +26,6 @@ check("Estimated Delta provenance bounds",features.every((f,i)=>Math.abs(f.estim
 check("Confluence score bounds",features.every(f=>f.score>=0&&f.score<=6),"six transparent binary factors");
 check("VWAP deviation bands are ordered",features.every(f=>f.vwap===null||(f.vwapLower!==null&&f.vwapUpper!==null&&f.vwapLower<=f.vwap&&f.vwap<=f.vwapUpper)),"weighted ±2σ bands around VWAP");
 check("Moving-average overlays include the long EMA",features[220].ema10!==null&&features[220].ema20!==null&&features[220].ema50!==null&&features[220].ema210!==null,"EMA10/20/50/210 available after warmup");
-const cut=350;
 const pivotFixture:Candle[]=Array.from({length:60},(_,i)=>({t:Date.UTC(2024,0,1)+i*3_600_000,o:100,h:i===25?110:101,l:99,c:100,v:1000}));
 const pivotFeatures=buildSniperFeatures(pivotFixture);
 check("Pivot confirmation is not backdated",pivotFeatures[27].structure.confirmedPivotHigh===null&&pivotFeatures[28].structure.confirmedPivotHigh===110,"pivot high at 25 becomes available at 28 (right=3)");
@@ -38,6 +37,7 @@ const fvgFeatures=buildSniperFeatures(fvgFixture);
 check("FVG remains active on its creation candle",fvgFeatures[50].fvg.bullish&&fvgFeatures[50].fvg.bullishActive,"new gap is not instantly self-mitigated");
 check("FVG midpoint mitigation occurs on later candles",!fvgFeatures[51].fvg.bullishActive,"later midpoint cross clears active zone");
 
+const cut=350;
 const prefix=buildSniperFeatures(data.slice(0,cut));
 const fullPrefix=features.slice(0,cut);
 const causal=prefix.every((f,i)=>f.score===fullPrefix[i].score&&f.structure.direction===fullPrefix[i].structure.direction&&f.estimatedCvd===fullPrefix[i].estimatedCvd&&f.htfEma9===fullPrefix[i].htfEma9&&f.vwap===fullPrefix[i].vwap);
@@ -81,6 +81,9 @@ const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{sta
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
 const sessionBlocked=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["london"]});
 check("Session allowlist rejects entries outside selected session",sessionBlocked.rejectedBySession>0,`non-London entries rejected=${sessionBlocked.rejectedBySession}`);
+const nyOverlap=runSniperBacktest(data,{scoreThreshold:1,allowedSessions:["new_york","overlap"]});
+check("NY + overlap filter restricts every new entry",nyOverlap.trades.every(t=>t.entrySession==="new_york"||t.entrySession==="overlap"),`trades=${nyOverlap.trades.length}, rejected=${nyOverlap.rejectedBySession}`);
+check("NY + overlap filter retains exit management",nyOverlap.trades.every(t=>t.exitReason==="stop"||t.exitReason==="target"||t.exitReason==="signal"||t.exitReason==="end"),"positions can still exit regardless of entry-session allowlist");
 check("1h data does not fabricate 09:30 ORB",features.every(f=>!f.orbReady),"ORB intentionally unavailable at 60m resolution");
 let duplicateRejected=false;
 try{const bad=[...data];bad[50]={...bad[50],t:bad[49].t};validateCandles(bad);}catch{duplicateRejected=true;}
