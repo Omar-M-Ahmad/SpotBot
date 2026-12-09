@@ -97,14 +97,37 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
   const storedParams = safeParseParams(cfg.paramsJson);
   const params = { ...defaultParams(strategy), ...storedParams };
 
-  let price = cfg.avgEntry > 0 ? cfg.avgEntry : 10_000;
+  // Never fabricate a market price. Prefer a live price, then the latest
+  // persisted market snapshot, then entry price for an open position; otherwise 0.
+  let price = cfg.avgEntry > 0 ? cfg.avgEntry : 0;
   let changePercent24h = 0;
   let readout: BotState["readout"] = [];
   let lastSignal: Signal | null = null;
+
   try {
-    const [livePrice, tickers] = await Promise.all([getPrice(cfg.symbol), getTickers([cfg.symbol])]);
-    price = livePrice;
+    price = await getPrice(cfg.symbol);
+  } catch {
+    const snapshot = await db.equitySnapshot.findFirst({
+      where: { botId: cfg.id },
+      orderBy: { createdAt: "desc" },
+      select: { price: true },
+    }).catch(() => null);
+    if (snapshot && Number.isFinite(snapshot.price) && snapshot.price > 0) {
+      price = snapshot.price;
+    }
+    actions.push("تعذر تحديث سعر السوق؛ تُعرض آخر قيمة محفوظة إن توفرت، ولم يُستخدم سعر افتراضي");
+  }
+
+  // Price, ticker statistics and candles are independent sources. A ticker
+  // outage must not discard a successfully fetched live price.
+  try {
+    const tickers = await getTickers([cfg.symbol]);
     changePercent24h = tickers[0]?.changePercent ?? 0;
+  } catch {
+    // Keep the last known 24h change as neutral when ticker statistics fail.
+  }
+
+  try {
     const klines = await getKlines(cfg.symbol, interval, 160);
     const closed = klines.slice(0, -1);
     if (closed.length >= 30) {
@@ -113,7 +136,7 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
       lastSignal = res.lastSignal;
     }
   } catch {
-    // في حال تعذر جلب السعر اللحظي نستمر بآخر قيمة معروفة
+    // Missing indicator data must not overwrite an independently valid price.
   }
 
   const positionValue = cfg.positionQty * price;
