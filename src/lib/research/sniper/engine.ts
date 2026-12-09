@@ -275,7 +275,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
       exposureBars++;
       const stopHit=c.l<=stop,targetHit=c.h>=target;
       if(stopHit||targetHit){
-        const raw=stopHit?stop:target;
+        const raw=stopHit?Math.min(c.o,stop):target;
         const exitPrice=raw*(1-cfg.slippageRate);
         const gross=qty*exitPrice,fee=gross*cfg.feeRate;
         cash+=gross-fee;totalFees+=fee;
@@ -307,8 +307,18 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
       if(buyQty>0){
         const spend=buyQty*fill,fee=spend*cfg.feeRate;
         cash-=spend+fee;totalFees+=fee;qty=buyQty;entry=fill;stop=candidateStop;target=fill+risk*cfg.rewardRisk;entryTime=c.t;entryIndex=i;
+        const entryBarStopHit=c.l<=stop,entryBarTargetHit=c.h>=target;
+        if(entryBarStopHit||entryBarTargetHit){
+          const rawExit=entryBarStopHit?Math.min(c.o,stop):target;
+          const exitPrice=rawExit*(1-cfg.slippageRate),gross=qty*exitPrice,exitFee=gross*cfg.feeRate;
+          cash+=gross-exitFee;totalFees+=exitFee;
+          const netPnl=(exitPrice-entry)*qty-exitFee-entry*qty*cfg.feeRate;
+          trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:0,exitReason:entryBarStopHit?"stop":"target"});
+          qty=0;exited=true;
+        }
       }
     }
+    if(qty>0){const adverseEquity=cash+qty*c.l;maxEquity=Math.max(maxEquity,equityAt(c.c));maxDd=Math.max(maxDd,(maxEquity-adverseEquity)/maxEquity*100);}
     const equity=equityAt(c.c);
     maxEquity=Math.max(maxEquity,equity);
     maxDd=Math.max(maxDd,(maxEquity-equity)/maxEquity*100);
