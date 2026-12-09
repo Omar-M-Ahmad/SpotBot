@@ -1,0 +1,81 @@
+import { db } from "../src/lib/db";
+import { assessRisk, anyCriticalFlag, type RiskContextInput } from "../src/lib/trading/risk";
+
+let passed = 0;
+let failed = 0;
+
+function check(name: string, ok: boolean, detail: string): void {
+  if (ok) {
+    passed++;
+    console.log(`PASS — ${name} (${detail})`);
+  } else {
+    failed++;
+    console.error(`FAIL — ${name} (${detail})`);
+  }
+}
+
+const now = 1_800_000_000_000;
+const base: RiskContextInput = {
+  botId: "risk-verification",
+  interval: "1h",
+  lastClosedCandleTime: now - 60 * 60_000,
+  serverNow: now,
+  initialCapital: 10_000,
+  balanceQuote: 8_000,
+  positionQty: 0.02,
+  equity: 10_000,
+  realizedPnlToday: 0,
+  peakEquity: 10_000,
+};
+
+const original = Object.getOwnPropertyDescriptor(db.systemState, "findUnique");
+Object.defineProperty(db.systemState, "findUnique", {
+  configurable: true,
+  value: async () => null,
+});
+
+try {
+  console.log("\n=== Risk engine fail-closed regression tests ===");
+
+  const healthy = await assessRisk(base);
+  check("Valid portfolio and fresh candle are accepted", !anyCriticalFlag(healthy), "no critical flags");
+
+  const nanEquity = await assessRisk({ ...base, equity: Number.NaN });
+  check("NaN equity blocks trading", nanEquity.balanceInvalid, "equity=NaN");
+
+  const infiniteEquity = await assessRisk({ ...base, equity: Number.POSITIVE_INFINITY });
+  check("Infinite equity blocks trading", infiniteEquity.balanceInvalid, "equity=Infinity");
+
+  const invalidPosition = await assessRisk({ ...base, positionQty: Number.NaN });
+  check("Non-finite position quantity blocks trading", invalidPosition.balanceInvalid, "positionQty=NaN");
+
+  const negativePosition = await assessRisk({ ...base, positionQty: -0.01 });
+  check("Negative position quantity blocks trading", negativePosition.balanceInvalid, "positionQty<0");
+
+  const negativeCash = await assessRisk({ ...base, balanceQuote: -1 });
+  check("Negative quote balance blocks trading", negativeCash.balanceInvalid, "balanceQuote<0");
+
+  const invalidCapital = await assessRisk({ ...base, initialCapital: 0 });
+  check("Zero initial capital blocks trading", invalidCapital.balanceInvalid, "initialCapital=0");
+
+  const invalidDailyPnl = await assessRisk({ ...base, realizedPnlToday: Number.NaN });
+  check("Non-finite daily PnL blocks trading", invalidDailyPnl.balanceInvalid, "realizedPnlToday=NaN");
+
+  const futureCandle = await assessRisk({ ...base, lastClosedCandleTime: now + 120_000 });
+  check("Future candle timestamp blocks trading", futureCandle.staleData, "timestamp is 2 minutes ahead");
+
+  const staleCandle = await assessRisk({ ...base, lastClosedCandleTime: now - 4 * 60 * 60_000 });
+  check("Stale candle blocks trading", staleCandle.staleData, "candle age exceeds 3 intervals");
+
+  const zeroEquity = await assessRisk({ ...base, equity: 0, peakEquity: 10_000 });
+  check("Zero equity triggers the drawdown limit", zeroEquity.drawdownBreached, "drawdown=100%");
+
+  const invalidPeak = await assessRisk({ ...base, peakEquity: Number.NaN });
+  check("Non-finite peak equity blocks trading", invalidPeak.balanceInvalid, "peakEquity=NaN");
+} finally {
+  if (original) Object.defineProperty(db.systemState, "findUnique", original);
+  else Reflect.deleteProperty(db.systemState, "findUnique");
+}
+
+console.log(`\nRisk checks: ${passed} passed / ${failed} failed`);
+process.exitCode = failed > 0 ? 1 : 0;

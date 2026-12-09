@@ -1,5 +1,6 @@
 // ===== طبقة الأمان: تحقق صارم + حد معدل + حماية المصدر + سجل تدقيق =====
 
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -30,6 +31,8 @@ export const walkForwardSchema = z.object({
   folds: z.number().int().min(2).max(5).optional(),
   initialCapital: z.number().finite().min(100).max(10_000_000).optional(),
   quoteOrderUsd: z.number().finite().min(10).max(1_000_000).optional(),
+  feeRate: z.number().finite().min(0).max(0.02).optional(),
+  slippageRate: z.number().finite().min(0).max(0.02).optional(),
 });
 
 export const botConfigSchema = z.object({
@@ -90,14 +93,96 @@ export function clientIp(req: Request): string {
   return process.env.NODE_ENV === "development" ? "local" : "untrusted-proxy";
 }
 
+// ---------- مصادقة الإدارة ----------
+
+export const ADMIN_SESSION_COOKIE = "spotbot_admin";
+export const ADMIN_SESSION_TTL_SECONDS = 12 * 60 * 60;
+
+function constantTimeMatch(candidate: string, expected: string): boolean {
+  const candidateBytes = Buffer.from(candidate, "utf8");
+  const expectedBytes = Buffer.from(expected, "utf8");
+  return candidateBytes.length === expectedBytes.length && timingSafeEqual(candidateBytes, expectedBytes);
+}
+
+function readCookie(req: Request, name: string): string | null {
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    try {
+      return decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function verifyAdminToken(candidate: string | null | undefined): boolean {
+  const expected = process.env.ADMIN_TOKEN;
+  return Boolean(expected && candidate && constantTimeMatch(candidate, expected));
+}
+
+/** إصدار جلسة موقعة قصيرة العمر؛ لا نضع كلمة مرور الإدارة نفسها داخل الكوكي. */
+export function createAdminSessionToken(now = Date.now()): string {
+  const secret = process.env.ADMIN_TOKEN;
+  if (!secret) throw new Error("ADMIN_TOKEN is not configured");
+  const expiresAt = Math.floor(now / 1000) + ADMIN_SESSION_TTL_SECONDS;
+  const nonce = randomBytes(16).toString("base64url");
+  const payload = `${expiresAt}.${nonce}`;
+  const signature = createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyAdminSessionToken(token: string | null | undefined, now = Date.now()): boolean {
+  const secret = process.env.ADMIN_TOKEN;
+  if (!secret || !token) return false;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [expiresAtRaw, nonce, signature] = parts;
+  if (!/^\d+$/.test(expiresAtRaw) || !/^[A-Za-z0-9_-]{20,30}$/.test(nonce) || !signature) return false;
+
+  const expiresAt = Number(expiresAtRaw);
+  const nowSeconds = Math.floor(now / 1000);
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowSeconds ||
+      expiresAt > nowSeconds + ADMIN_SESSION_TTL_SECONDS + 60) return false;
+
+  const payload = `${expiresAtRaw}.${nonce}`;
+  const expected = createHmac("sha256", secret).update(payload).digest("base64url");
+  return constantTimeMatch(signature, expected);
+}
+
+export function isAdminAuthenticated(req: Request): boolean {
+  const headerToken = req.headers.get("x-admin-token");
+  if (headerToken && verifyAdminToken(headerToken)) return true;
+  return verifyAdminSessionToken(readCookie(req, ADMIN_SESSION_COOKIE));
+}
+
+async function requireAdmin(req: Request, routeKey: string): Promise<NextResponse | null> {
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (!adminToken || (process.env.NODE_ENV === "production" && Buffer.byteLength(adminToken, "utf8") < 32)) {
+    if (process.env.NODE_ENV === "production") {
+      return NextResponse.json(
+        { error: "إعداد مصادقة الإدارة غير مكتمل على الخادم" },
+        { status: 503 },
+      );
+    }
+    return null;
+  }
+
+  if (!isAdminAuthenticated(req)) {
+    await logAudit("security", "admin_token_rejected", routeKey);
+    return NextResponse.json({ error: "يتطلب هذا الإجراء تسجيل دخول الإدارة" }, { status: 401 });
+  }
+
+  return null;
+}
+
 // ---------- حماية عمليات التعديل ----------
 
 /**
- * الحماية الموحدة لعمليات التعديل (POST):
- * 1) حد المعدل حسب IP والمسار.
- * 2) فحص المصدر (Origin) — يمنع الطلبات من مواقع خارجية.
- * 3) رمز إدارة اختياري: إذا عُيّن ADMIN_TOKEN في البيئة يجب إرساله في x-admin-token.
- * يعيد NextResponse عند الرفض أو null عند السماح.
+ * حماية موحدة لعمليات التعديل: مصادقة الإدارة + حد المعدل + حماية CSRF.
+ * في الإنتاج، غياب ADMIN_TOKEN أو كونه أقصر من 32 بايت يمنع العمليات افتراضياً.
  */
 export async function guardMutation(
   req: Request,
@@ -115,7 +200,6 @@ export async function guardMutation(
     );
   }
 
-  // تحقق CSRF: نرفض Origin المخالف وطلبات المتصفح الموسومة cross-site.
   const origin = req.headers.get("origin");
   const secFetchSite = req.headers.get("sec-fetch-site");
   let originMismatch = false;
@@ -131,16 +215,23 @@ export async function guardMutation(
     return NextResponse.json({ error: "طلب من مصدر غير مصرح" }, { status: 403 });
   }
 
-  const adminToken = process.env.ADMIN_TOKEN;
-  if (adminToken) {
-    const provided = req.headers.get("x-admin-token");
-    if (provided !== adminToken) {
-      await logAudit("security", "admin_token_rejected", routeKey);
-      return NextResponse.json({ error: "يتطلب هذا الإجراء رمز الإدارة" }, { status: 401 });
-    }
-  }
+  return requireAdmin(req, routeKey);
+}
 
-  return null;
+/** حماية بيانات الإدارة المقروءة (GET) مع حد معدل منفصل. */
+export async function guardRead(
+  req: Request,
+  routeKey: string,
+  opts?: { maxRequests?: number; windowMs?: number },
+): Promise<NextResponse | null> {
+  const rl = rateLimit(`read:${routeKey}:${clientIp(req)}`, opts?.maxRequests ?? 60, opts?.windowMs ?? 60_000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: `تجاوزت حد الطلبات المسموح — أعد المحاولة بعد ${rl.retryAfterSec} ثانية` },
+      { status: 429, headers: { "retry-after": String(rl.retryAfterSec) } },
+    );
+  }
+  return requireAdmin(req, routeKey);
 }
 
 /** استخراج آمن لجسم الطلب مع رسالة خطأ موحدة */

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runWalkForward, listExperiments } from "@/lib/trading/walkforward";
-import { walkForwardSchema, guardMutation, safeJson } from "@/lib/security/guard";
+import { walkForwardSchema, guardMutation, guardRead, safeJson } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -23,7 +23,9 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const denied = await guardRead(req, "walkforward_history");
+  if (denied) return denied;
   try {
     const experiments = await listExperiments(10);
     return NextResponse.json({ experiments });

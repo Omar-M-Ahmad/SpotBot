@@ -10,7 +10,7 @@
 import { db } from "@/lib/db";
 import { getKlines, getPrice, getTickers, isInterval, intervalInfo } from "./market";
 import { defaultParams, getStrategy } from "./strategies";
-import { planBuy, planSell, excursion, rMultiple } from "./trading/orderMath";
+import { planBuy, planSell, excursion, rMultiple, calculateRoundTripPnl } from "./trading/orderMath";
 import { assessRisk, anyCriticalFlag, isKillSwitchOn } from "./trading/risk";
 import { createPrismaLearningStore } from "./trading/learning/store";
 import { decideAdaptive, learnFromClosedTrade } from "./trading/learning/pipeline";
@@ -116,13 +116,19 @@ async function toState(botId: string = BOT_ID, actions: string[] = []): Promise<
 
   const positionValue = cfg.positionQty * price;
   const equity = cfg.balanceQuote + positionValue;
-  const unrealizedPnl = cfg.positionQty > 0 ? cfg.positionQty * (price - cfg.avgEntry) : 0;
 
-  const [trades, snapshots, killSwitch] = await Promise.all([
+  const [trades, snapshots, killSwitch, openBuyTrade] = await Promise.all([
     db.trade.findMany({ where: { botId: cfg.id }, orderBy: { createdAt: "desc" }, take: 60 }),
     db.equitySnapshot.findMany({ where: { botId: cfg.id }, orderBy: { createdAt: "desc" }, take: 300 }),
     isKillSwitchOn(),
+    cfg.positionQty > 0
+      ? db.trade.findFirst({ where: { botId: cfg.id, side: "BUY" }, orderBy: { createdAt: "desc" } })
+      : Promise.resolve(null),
   ]);
+  // صافي الربح العائم يشمل رسوم الدخول المدفوعة بالفعل.
+  const unrealizedPnl = cfg.positionQty > 0
+    ? cfg.positionQty * (price - cfg.avgEntry) - (openBuyTrade?.fee ?? 0)
+    : 0;
 
   const [decisionsCount, mistakesCount] = await Promise.all([
     db.decisionLog.count({ where: { botId: cfg.id } }),
@@ -203,37 +209,49 @@ async function executeBuy(
   });
   if (!plan.ok) return null;
 
-  await db.trade.create({
-    data: {
-      botId: cfgId,
-      symbol,
-      side: "BUY",
-      price: plan.execPrice,
-      qty: plan.qty,
-      quoteAmount: plan.notional,
-      fee: plan.fee,
-      pnl: null,
-      pnlPct: null,
-      reason,
-      equityAfter: cfg.balanceQuote - plan.totalDebit + plan.qty * plan.execPrice,
-      candleTime,
-      regime: adaptive?.regime,
-      confidence: adaptive?.confidence,
-      expertId: adaptive?.expertId,
-      entryAtrPct: adaptive?.entryAtrPct,
-      entryDecisionId: adaptive?.decisionId,
-    },
+  // تحديث الرصيد والمركز وسجل الصفقة داخل معاملة واحدة، مع CAS لمنع الشراء المكرر
+  // عبر أكثر من عملية Node.js أو أكثر من نسخة خادم.
+  const committed = await db.$transaction(async (tx) => {
+    const claimed = await tx.botConfig.updateMany({
+      where: {
+        id: cfgId,
+        status: "RUNNING",
+        positionQty: 0,
+        balanceQuote: cfg.balanceQuote,
+      },
+      data: {
+        balanceQuote: cfg.balanceQuote - plan.totalDebit,
+        positionQty: plan.qty,
+        avgEntry: plan.execPrice,
+        totalFees: cfg.totalFees + plan.fee,
+        lastSnapshotAt: Math.floor(Date.now() / 1000),
+      },
+    });
+    if (claimed.count !== 1) return false;
+    await tx.trade.create({
+      data: {
+        botId: cfgId,
+        symbol,
+        side: "BUY",
+        price: plan.execPrice,
+        qty: plan.qty,
+        quoteAmount: plan.notional,
+        fee: plan.fee,
+        pnl: null,
+        pnlPct: null,
+        reason,
+        equityAfter: cfg.balanceQuote - plan.totalDebit + plan.qty * plan.execPrice,
+        candleTime,
+        regime: adaptive?.regime,
+        confidence: adaptive?.confidence,
+        expertId: adaptive?.expertId,
+        entryAtrPct: adaptive?.entryAtrPct,
+        entryDecisionId: adaptive?.decisionId,
+      },
+    });
+    return true;
   });
-  await db.botConfig.update({
-    where: { id: cfgId },
-    data: {
-      balanceQuote: cfg.balanceQuote - plan.totalDebit,
-      positionQty: plan.qty,
-      avgEntry: plan.execPrice,
-      totalFees: cfg.totalFees + plan.fee,
-      lastSnapshotAt: Math.floor(Date.now() / 1000),
-    },
-  });
+  if (!committed) return null;
   await logAudit("engine", "paper_buy", `${symbol} qty=${plan.qty.toFixed(6)} @${plan.execPrice.toFixed(2)} fee=${plan.fee.toFixed(2)}`);
   return { qty: plan.qty, price: plan.execPrice, fee: plan.fee };
 }
@@ -255,16 +273,22 @@ async function executeSell(
     feeRate: cfg.feeRate,
     slippageRate: cfg.slippageRate,
   });
-  const costBasis = cfg.positionQty * cfg.avgEntry;
-  const pnl = plan.netProceeds - costBasis;
-  const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
-  const newBalance = cfg.balanceQuote + plan.netProceeds;
+  if (!plan.ok) return null;
 
   // اربط الإغلاق بسجل قرار الدخول الخاص بالمركز المفتوح، لا بآخر BUY في السجل.
   const openBuyTrade = await db.trade.findFirst({
     where: { botId: cfgId, side: "BUY" },
     orderBy: { createdAt: "desc" },
   });
+  const accounting = calculateRoundTripPnl({
+    qty: cfg.positionQty,
+    entryPrice: cfg.avgEntry,
+    entryFee: openBuyTrade?.fee ?? 0,
+    exitNetProceeds: plan.netProceeds,
+  });
+  const pnl = accounting.netPnl;
+  const pnlPct = accounting.pnlPct;
+  const newBalance = cfg.balanceQuote + plan.netProceeds;
   const entryDecision = openBuyTrade?.entryDecisionId
     ? await db.decisionLog.findUnique({ where: { id: openBuyTrade.entryDecisionId } })
     : null;
@@ -300,39 +324,51 @@ async function executeSell(
     maePct = Math.round(ex.maePct * 100) / 100;
   }
 
-  await db.trade.create({
-    data: {
-      botId: cfgId,
-      symbol,
-      side: "SELL",
-      price: plan.execPrice,
-      qty: cfg.positionQty,
-      quoteAmount: plan.notional,
-      fee: plan.fee,
-      pnl,
-      pnlPct,
-      reason,
-      equityAfter: newBalance,
-      candleTime,
-      regime: entryRegime,
-      confidence: openBuyTrade?.confidence ?? entryDecision?.confidence,
-      expertId: entryExpert,
-      entryDecisionId: openBuyTrade?.entryDecisionId,
-      mfePct,
-      maePct,
-    },
+  // إغلاق المركز وتسجيل البيع وتحديث المحفظة كوحدة ذرية؛ CAS يمنع إغلاق المركز مرتين.
+  const committed = await db.$transaction(async (tx) => {
+    const claimed = await tx.botConfig.updateMany({
+      where: {
+        id: cfgId,
+        status: "RUNNING",
+        positionQty: cfg.positionQty,
+        avgEntry: cfg.avgEntry,
+        balanceQuote: cfg.balanceQuote,
+      },
+      data: {
+        balanceQuote: newBalance,
+        positionQty: 0,
+        avgEntry: 0,
+        realizedPnl: cfg.realizedPnl + pnl,
+        totalFees: cfg.totalFees + plan.fee,
+        lastSnapshotAt: Math.floor(Date.now() / 1000),
+      },
+    });
+    if (claimed.count !== 1) return false;
+    await tx.trade.create({
+      data: {
+        botId: cfgId,
+        symbol,
+        side: "SELL",
+        price: plan.execPrice,
+        qty: cfg.positionQty,
+        quoteAmount: plan.notional,
+        fee: plan.fee,
+        pnl,
+        pnlPct,
+        reason,
+        equityAfter: newBalance,
+        candleTime,
+        regime: entryRegime,
+        confidence: openBuyTrade?.confidence ?? entryDecision?.confidence,
+        expertId: entryExpert,
+        entryDecisionId: openBuyTrade?.entryDecisionId,
+        mfePct,
+        maePct,
+      },
+    });
+    return true;
   });
-  await db.botConfig.update({
-    where: { id: cfgId },
-    data: {
-      balanceQuote: newBalance,
-      positionQty: 0,
-      avgEntry: 0,
-      realizedPnl: cfg.realizedPnl + pnl,
-      totalFees: cfg.totalFees + plan.fee,
-      lastSnapshotAt: Math.floor(Date.now() / 1000),
-    },
-  });
+  if (!committed) return null;
   await logAudit("engine", "paper_sell", `${symbol} pnl=${pnl.toFixed(2)} (${pnlPct.toFixed(2)}%)`);
 
   // التعلم من متجه OLR الأصلي فقط. السجلات القديمة التي لا تحتويه لا تُدرّب بميزات مخمّنة.
@@ -467,7 +503,15 @@ export async function botTick(): Promise<BotTickResult> {
 
       if (lastClosed) {
         // 1) فحص محرك المخاطر — سلطة النقض المطلقة قبل أي قرار
-        const priceNow = await getPrice(cfg.symbol).catch(() => cfg.avgEntry || cfg.balanceQuote);
+        let priceNow: number;
+        try {
+          priceNow = await getPrice(cfg.symbol);
+        } catch (error) {
+          // لا تستخدم سعر الدخول أو الرصيد كبديل لسعر السوق؛ ذلك قد يخفي تراجعاً حقيقياً.
+          actions.push("تعذر تحديث سعر السوق — تم تجاوز هذه الدورة دون أي قرار تداول");
+          await logAudit("risk", "market_price_unavailable", String(error).slice(0, 300));
+          return toState(BOT_ID, actions);
+        }
         const equityNow = cfg.balanceQuote + cfg.positionQty * priceNow;
         const risk = await assessRisk({
           botId: cfg.id,

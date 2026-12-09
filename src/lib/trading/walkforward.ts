@@ -4,7 +4,7 @@
 
 import { getHistoricalCandles } from "./marketHistory";
 import { intervalInfo } from "../market";
-import { planBuy, planSell } from "./orderMath";
+import { planBuy, planSell, calculateRoundTripPnl } from "./orderMath";
 import { atr } from "../indicators";
 import { defaultParams, getStrategy } from "../strategies";
 import { db } from "@/lib/db";
@@ -30,6 +30,7 @@ export interface FoldResult {
   testTo: number;
   bestParams: Record<string, number>;
   trainScore: number;
+  train: { returnPct: number; maxDrawdownPct: number; trades: number; sharpe: number | null };
   oos: {
     returnPct: number;
     maxDrawdownPct: number;
@@ -49,6 +50,9 @@ export interface WalkForwardAggregate {
   positiveFolds: number;
   consistencyPct: number;
   combinedOOSReturnPct: number;
+  worstFoldReturnPct: number;
+  worstFoldDrawdownPct: number;
+  totalOosTrades: number;
   noteAr: string;
 }
 
@@ -63,8 +67,8 @@ export interface WalkForwardResult {
   dataQuality: { missingCandles: number; duplicatesRemoved: number; invalidRemoved: number };
 }
 
-/** شبكة معاملات صغيرة ومنضبطة (3 نقاط لكل معامل، بسقف 24 توليفة لمنع الإفراط في المطابقة) */
-function buildParamGrid(strategyId: string): Record<string, number>[] {
+/** شبكة معاملات صغيرة ومنضبطة (3 نقاط لكل معامل، بسقف 24 توليفة موزعة على الشبكة الكاملة). */
+export function buildParamGrid(strategyId: string): Record<string, number>[] {
   const strategy = getStrategy(strategyId);
   const base = defaultParams(strategy);
   const perParam: Record<string, number[]> = {};
@@ -83,13 +87,9 @@ function buildParamGrid(strategyId: string): Record<string, number>[] {
       for (const v of perParam[k]) next.push({ ...combo, [k]: v });
     }
     combos = next;
-    if (combos.length > 24) {
-      // تقليل التوليفات بأخذ خطوات متساوية (منع انفجار الشبكة)
-      const stride = Math.ceil(combos.length / 24);
-      combos = combos.filter((_, i) => i % stride === 0).slice(0, 24);
-    }
   }
-  return combos;
+  if (combos.length <= 24) return combos;
+  return Array.from({ length: 24 }, (_, i) => combos[Math.round(i * (combos.length - 1) / 23)]);
 }
 
 /** درجة قوية: عائد معدلاً بالتراجع مع عقوبة قلة الصفقات (لا تحسين على العائد وحده) */
@@ -98,12 +98,26 @@ function robustScore(returnPct: number, maxDDPct: number, trades: number): numbe
 }
 
 /** محاكي مدمج بنفس نموذج التنفيذ v2: إشارة الشمعة i → تنفيذ على افتتاح i+1 */
-function simulate(
+export interface WalkForwardSimulationOptions {
+  initialCapital: number;
+  quoteOrderUsd: number;
+  feeRate: number;
+  slippageRate: number;
+  periodsPerYear: number;
+  evaluationStartIndex?: number;
+}
+
+export function simulate(
   candles: Candle[],
   strategyId: string,
   params: Record<string, number>,
-  opts: { initialCapital: number; quoteOrderUsd: number; feeRate: number; slippageRate: number; periodsPerYear: number; evaluationStartIndex?: number },
+  opts: WalkForwardSimulationOptions,
 ): { metrics: { returnPct: number; maxDrawdownPct: number; trades: number; winRate: number; profitFactor: number | null; sharpe: number | null; totalFees: number; benchmarkPct: number }; trades: TradeRecord[] } {
+  if (![opts.initialCapital, opts.quoteOrderUsd, opts.feeRate, opts.slippageRate, opts.periodsPerYear].every(Number.isFinite) ||
+      opts.initialCapital <= 0 || opts.quoteOrderUsd <= 0 || opts.feeRate < 0 || opts.feeRate >= 1 ||
+      opts.slippageRate < 0 || opts.slippageRate >= 1 || opts.periodsPerYear <= 0) {
+    throw new RangeError("إعدادات محاكاة Walk-Forward غير صالحة");
+  }
   const strategy = getStrategy(strategyId);
   const { signals } = strategy.compute(candles, params);
   const atrSeries = atr(candles, 14);
@@ -111,6 +125,7 @@ function simulate(
   let cash = opts.initialCapital;
   let qty = 0;
   let avgEntry = 0;
+  let entryFee = 0;
   let entryIdx = -1;
   let entryAtrPct = 0;
   let peak = opts.initialCapital;
@@ -138,6 +153,7 @@ function simulate(
     totalFees += plan.fee;
     qty = plan.qty;
     avgEntry = plan.execPrice;
+    entryFee = plan.fee;
     entryIdx = i;
     const a = atrSeries[i];
     entryAtrPct = a != null && c.c > 0 ? (a / c.c) * 100 : 0;
@@ -147,9 +163,9 @@ function simulate(
     if (qty <= 0) return;
     const c = candles[i];
     const plan = planSell({ qty, price: c.o, feeRate: opts.feeRate, slippageRate: opts.slippageRate });
-    const costBasis = qty * avgEntry;
-    const pnl = plan.netProceeds - costBasis;
-    const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+    const accounting = calculateRoundTripPnl({ qty, entryPrice: avgEntry, entryFee, exitNetProceeds: plan.netProceeds });
+    const pnl = accounting.netPnl;
+    const pnlPct = accounting.pnlPct;
     cash += plan.netProceeds;
     totalFees += plan.fee;
     if (pnl >= 0) { wins += 1; grossWin += pnl; } else { grossLoss += -pnl; }
@@ -157,6 +173,7 @@ function simulate(
     trades.push({ t: c.t, side: "SELL", price: plan.execPrice, qty, quoteAmount: plan.notional, fee: plan.fee, pnl, pnlPct, equityAfter: cash, reason: strategy.sellReasonAr, candleTime: c.t });
     qty = 0;
     avgEntry = 0;
+    entryFee = 0;
     entryIdx = -1;
   };
 
@@ -183,9 +200,9 @@ function simulate(
     const c = candles[lastIdx];
     const preLiquidationEquity = cash + qty * c.c;
     const plan = planSell({ qty, price: c.c, feeRate: opts.feeRate, slippageRate: opts.slippageRate });
-    const costBasis = qty * avgEntry;
-    const pnl = plan.netProceeds - costBasis;
-    const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+    const accounting = calculateRoundTripPnl({ qty, entryPrice: avgEntry, entryFee, exitNetProceeds: plan.netProceeds });
+    const pnl = accounting.netPnl;
+    const pnlPct = accounting.pnlPct;
     cash += plan.netProceeds;
     totalFees += plan.fee;
     if (pnl >= 0) { wins += 1; grossWin += pnl; } else { grossLoss += -pnl; }
@@ -203,6 +220,7 @@ function simulate(
     if (dd > maxDD) maxDD = dd;
     qty = 0;
     avgEntry = 0;
+    entryFee = 0;
     entryIdx = -1;
   }
   const finalEquity = cash;
@@ -267,12 +285,14 @@ export async function runWalkForward(input: WalkForwardInput): Promise<WalkForwa
 
     let bestParams = defaultParams(strategy);
     let bestScore = -Infinity;
+    let bestTrainMetrics: ReturnType<typeof simulate>["metrics"] | null = null;
     for (const combo of grid) {
       const sim = simulate(trainSlice, input.strategyId, combo, { ...opts, periodsPerYear });
       const score = robustScore(sim.metrics.returnPct, sim.metrics.maxDrawdownPct, sim.metrics.trades);
       if (score > bestScore) {
         bestScore = score;
         bestParams = combo;
+        bestTrainMetrics = sim.metrics;
       }
     }
 
@@ -288,6 +308,12 @@ export async function runWalkForward(input: WalkForwardInput): Promise<WalkForwa
       testTo: candles[testEnd - 1].t,
       bestParams,
       trainScore: Number.isFinite(bestScore) ? Math.round(bestScore * 100) / 100 : 0,
+      train: {
+        returnPct: Math.round((bestTrainMetrics?.returnPct ?? 0) * 100) / 100,
+        maxDrawdownPct: Math.round((bestTrainMetrics?.maxDrawdownPct ?? 0) * 100) / 100,
+        trades: bestTrainMetrics?.trades ?? 0,
+        sharpe: bestTrainMetrics?.sharpe != null ? Math.round(bestTrainMetrics.sharpe * 100) / 100 : null,
+      },
       oos: {
         returnPct: Math.round(oosSim.metrics.returnPct * 100) / 100,
         maxDrawdownPct: Math.round(oosSim.metrics.maxDrawdownPct * 100) / 100,
@@ -314,6 +340,9 @@ export async function runWalkForward(input: WalkForwardInput): Promise<WalkForwa
     positiveFolds: positive,
     consistencyPct: Math.round((positive / folds) * 1000) / 10,
     combinedOOSReturnPct: Math.round(combined * 1000) / 10,
+    worstFoldReturnPct: Math.round(Math.min(...oosReturns) * 100) / 100,
+    worstFoldDrawdownPct: Math.round(Math.max(...oosDDs) * 100) / 100,
+    totalOosTrades: foldsResults.reduce((sum, fold) => sum + fold.oos.trades, 0),
     noteAr:
       "النتائج خارج العينة (OOS) حُسبت على قطاعات لم ترها مرحلة التحسين إطلاقاً — بهذه الطريقة فقط يُقاس الأداء الحقيقي المتوقع.",
   };

@@ -1,8 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import ZAI from "z-ai-web-dev-sdk";
+import { z } from "zod";
+import { guardMutation } from "@/lib/security/guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+const analyzeSchema = z.object({
+  kind: z.enum(["backtest", "bot"]),
+  metrics: z.record(z.string(), z.unknown()),
+  symbol: z.string().max(20).optional(),
+  interval: z.string().max(8).optional(),
+  strategyName: z.string().max(80).optional(),
+  period: z.string().max(120).optional(),
+}).superRefine((value, ctx) => {
+  if (Object.keys(value.metrics).length > 64) {
+    ctx.addIssue({ code: "custom", message: "عدد المقاييس يتجاوز الحد المسموح" });
+  }
+  if (JSON.stringify(value.metrics).length > 16_000) {
+    ctx.addIssue({ code: "custom", message: "حجم المقاييس يتجاوز الحد المسموح" });
+  }
+});
 
 interface AnalyzeBody {
   kind: "backtest" | "bot";
@@ -36,11 +54,25 @@ ${context}`;
 }
 
 export async function POST(req: NextRequest) {
+  const denied = await guardMutation(req, "ai_analyze", { maxRequests: 5, windowMs: 60_000 });
+  if (denied) return denied;
   try {
-    const body = (await req.json()) as AnalyzeBody;
-    if (!body || typeof body.metrics !== "object" || body.metrics == null) {
-      return NextResponse.json({ error: "معطيات التحليل ناقصة" }, { status: 400 });
+    const contentLength = Number(req.headers.get("content-length") ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > 24_000) {
+      return NextResponse.json({ error: "حجم الطلب أكبر من الحد المسموح" }, { status: 413 });
     }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return NextResponse.json({ error: "صيغة الطلب غير صالحة" }, { status: 400 });
+    }
+    const parsed = analyzeSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json({ error: "معطيات التحليل غير صالحة أو تتجاوز الحدود" }, { status: 400 });
+    }
+    const body = parsed.data as AnalyzeBody;
 
     const zai = await ZAI.create();
     const completion = await zai.chat.completions.create({

@@ -36,11 +36,21 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Validate Prisma schema and generate client
         run: pnpm db:validate && pnpm db:generate
+      - name: Prepare CI SQLite database
+        run: mkdir -p db && pnpm db:push
       - name: Type check
         run: pnpm typecheck
       - name: Lint
         run: pnpm lint
       - name: Deterministic tests
         run: pnpm test
+      - name: Database transaction and concurrency tests
+        run: pnpm test:db
+      - name: Security regression tests
+        run: pnpm test:security
+      - name: Research and walk-forward regression tests
+        run: pnpm test:research
+      - name: Risk engine regression tests
+        run: pnpm test:risk
       - name: Production build
         run: pnpm build
