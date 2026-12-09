@@ -51,7 +51,8 @@ orbFixture[7]={...orbFixture[7],o:100,h:103,l:99.5,c:102};
 const orbFeatures=buildSniperFeatures(orbFixture,{...DEFAULT_SNIPER_CONFIG,candleMinutes:15});
 check("15m ORB builds after the full 09:30–10:30 NY window",orbFeatures[6].orbReady,"ORB ready from 10:30 New York local time");
 check("15m ORB breakout is surfaced as a confluence factor",orbFeatures[7].factors.orbBreakout,"close above completed opening-range high");
-\nconst winterOverlap=Date.UTC(2026,0,5,14,30);
+
+const winterOverlap=Date.UTC(2026,0,5,14,30);
 const summerOverlap=Date.UTC(2026,6,6,13,30);
 check("IANA session/DST winter handling",classifySession(winterOverlap)==="overlap",classifySession(winterOverlap));
 check("IANA session/DST summer handling",classifySession(summerOverlap)==="overlap",classifySession(summerOverlap));
