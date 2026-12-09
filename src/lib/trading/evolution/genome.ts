@@ -221,7 +221,7 @@ function randomPredicate(rng: SeededRandom): PredicateNode {
   return {
     kind: "predicate",
     feature,
-    period: rng.int(MIN_PERIOD, MAX_PERIOD),
+    period: TIME_FEATURES.includes(feature) ? MIN_PERIOD : rng.int(MIN_PERIOD, MAX_PERIOD),
     operator: rng.pick(OPERATORS),
     threshold,
   };
@@ -306,12 +306,18 @@ function mutateRule(rule: RuleNode, rng: SeededRandom): RuleNode {
   if (field === 0) {
     const alternatives = FEATURES.filter((feature) => feature !== next.feature);
     next.feature = rng.pick(alternatives);
+    next.period = TIME_FEATURES.includes(next.feature) ? MIN_PERIOD : rng.int(MIN_PERIOD, MAX_PERIOD);
     const bounds = thresholdBounds(next.feature) as [number, number];
     next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
   } else if (field === 1) {
     next.operator = rng.pick(OPERATORS.filter((operator) => operator !== next.operator));
   } else if (field === 2) {
-    next.period = rng.int(MIN_PERIOD, MAX_PERIOD);
+    if (TIME_FEATURES.includes(next.feature)) {
+      const bounds = thresholdBounds(next.feature) as [number, number];
+      next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
+    } else {
+      next.period = rng.int(MIN_PERIOD, MAX_PERIOD);
+    }
   } else {
     const bounds = thresholdBounds(next.feature) as [number, number];
     next.threshold = Math.round((bounds[0] + rng.next() * (bounds[1] - bounds[0])) * 1000) / 1000;
