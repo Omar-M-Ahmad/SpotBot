@@ -106,7 +106,7 @@ async function main(): Promise<void> {
     const source = args["news-calendar-source"]?.trim();
     const fromText = args["news-calendar-from"] ?? "";
     const toText = args["news-calendar-to"] ?? "";
-    const hasExplicitZone = (value: string) => /(Z|[+-]\\d{2}:?\\d{2})$/i.test(value);
+    const hasExplicitZone = (value: string) => /(Z|[+-]\d{2}:?\d{2})$/i.test(value);
     if (!source || !fromText || !toText || !hasExplicitZone(fromText) || !hasExplicitZone(toText)) {
       throw new Error("News calendar requires --news-calendar-source and explicit-offset --news-calendar-from/--news-calendar-to timestamps.");
     }
