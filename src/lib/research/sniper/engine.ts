@@ -1,0 +1,307 @@
+import type { Candle } from "../../types";
+
+export type SessionName = "sydney" | "asia" | "london" | "new_york" | "overlap" | "off";
+export interface SniperConfig {
+  pivotLeft: number;
+  pivotRight: number;
+  equalAtrTolerance: number;
+  minFvgAtr: number;
+  volumeLookback: number;
+  minVolumeRatio: number;
+  scoreThreshold: number;
+  stopAtrBuffer: number;
+  rewardRisk: number;
+  feeRate: number;
+  slippageRate: number;
+  initialCapital: number;
+  orderFraction: number;
+  candleMinutes: number;
+  useSessionFilter: boolean;
+  blackoutWindows: Array<{ start: number; end: number }>;
+}
+export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
+  pivotLeft: 3, pivotRight: 3, equalAtrTolerance: 0.12,
+  minFvgAtr: 0.08, volumeLookback: 20, minVolumeRatio: 1.15,
+  scoreThreshold: 4, stopAtrBuffer: 0.2, rewardRisk: 2,
+  feeRate: 0.001, slippageRate: 0.0005, initialCapital: 10_000,
+  orderFraction: 0.95, candleMinutes: 60, useSessionFilter: false,
+  blackoutWindows: [],
+};
+export interface StructureState {
+  direction: -1 | 0 | 1;
+  bos: boolean;
+  choch: boolean;
+  confirmedPivotHigh: number | null;
+  confirmedPivotLow: number | null;
+  equalHigh: number | null;
+  equalLow: number | null;
+  sweptLow: boolean;
+  sweptHigh: boolean;
+}
+export interface FvgState {
+  bullish: boolean;
+  bearish: boolean;
+  bullishMid: number | null;
+  bearishMid: number | null;
+  bullishActive: boolean;
+  bearishActive: boolean;
+}
+export interface SniperFeature {
+  t: number;
+  structure: StructureState;
+  fvg: FvgState;
+  estimatedDelta: number;
+  estimatedCvd: number;
+  vwap: number | null;
+  ema20: number | null;
+  ema50: number | null;
+  htfEma9: number | null;
+  session: SessionName;
+  orbHigh: number | null;
+  orbLow: number | null;
+  orbReady: boolean;
+  score: number;
+  factors: {
+    bullishStructure: boolean;
+    liquiditySweep: boolean;
+    bullishFvg: boolean;
+    positiveEstimatedDelta: boolean;
+    valueAndMtf: boolean;
+  };
+  signal: "BUY" | "SELL" | null;
+}
+export interface SniperTrade {
+  entryTime: number; exitTime: number; entryPrice: number; exitPrice: number;
+  quantity: number; netPnl: number; returnPct: number; barsHeld: number;
+  exitReason: "stop" | "target" | "signal" | "end";
+}
+export interface SniperBacktest {
+  initialCapital: number; finalEquity: number; returnPct: number;
+  buyHoldReturnPct: number; maxDrawdownPct: number; trades: SniperTrade[];
+  wins: number; losses: number; winRatePct: number; profitFactor: number | null;
+  totalFees: number; exposurePct: number; sharpe: number | null;
+  featureCount: number; buySignals: number; rejectedByNews: number;
+  rejectedBySession: number; dataFrom: number; dataTo: number;
+  assumptions: string[];
+}
+
+function finiteCandle(c: Candle): boolean {
+  return [c.t,c.o,c.h,c.l,c.c,c.v].every(Number.isFinite) &&
+    c.t > 0 && c.o > 0 && c.h >= Math.max(c.o,c.c) &&
+    c.l > 0 && c.l <= Math.min(c.o,c.c) && c.v >= 0;
+}
+export function validateCandles(candles: Candle[]): void {
+  if (candles.length < 100) throw new RangeError("At least 100 candles are required");
+  for (let i=0;i<candles.length;i++) {
+    if (!finiteCandle(candles[i])) throw new RangeError(`Invalid OHLCV candle at index ${i}`);
+    if (i && candles[i].t <= candles[i-1].t) throw new RangeError("Candles must be strictly chronological and unique");
+  }
+}
+function trueRange(c: Candle, prev: Candle | undefined): number {
+  return prev ? Math.max(c.h-c.l,Math.abs(c.h-prev.c),Math.abs(c.l-prev.c)) : c.h-c.l;
+}
+function atrAt(data: Candle[], i: number, period=14): number | null {
+  if (i < period) return null;
+  let sum=0;
+  for(let k=i-period+1;k<=i;k++) sum+=trueRange(data[k],data[k-1]);
+  return sum/period;
+}
+function emaSeries(data: Candle[], period: number): Array<number|null> {
+  const out:Array<number|null>=Array(data.length).fill(null);
+  if(data.length<period) return out;
+  let value=0;
+  for(let i=0;i<period;i++) value+=data[i].c;
+  value/=period; out[period-1]=value;
+  const alpha=2/(period+1);
+  for(let i=period;i<data.length;i++){value=data[i].c*alpha+value*(1-alpha);out[i]=value;}
+  return out;
+}
+function localClock(timestamp:number, zone:string):{date:string;minute:number} {
+  const parts=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date(timestamp));
+  const p=Object.fromEntries(parts.map(x=>[x.type,x.value]));
+  return {date:`${p.year}-${p.month}-${p.day}`,minute:Number(p.hour)*60+Number(p.minute)};
+}
+export function classifySession(timestamp:number):SessionName {
+  const sydney=localClock(timestamp,"Australia/Sydney").minute;
+  const tokyo=localClock(timestamp,"Asia/Tokyo").minute;
+  const london=localClock(timestamp,"Europe/London").minute;
+  const ny=localClock(timestamp,"America/New_York").minute;
+  const inRange=(m:number,a:number,b:number)=>m>=a&&m<b;
+  const isLondon=inRange(london,8*60,17*60);
+  const isNy=inRange(ny,9*60+30,16*60);
+  if(isLondon&&isNy) return "overlap";
+  if(isLondon) return "london";
+  if(isNy) return "new_york";
+  if(inRange(tokyo,9*60,18*60)) return "asia";
+  if(inRange(sydney,7*60,16*60)) return "sydney";
+  return "off";
+}
+function isPivot(data:Candle[], pivotIndex:number, left:number,right:number, high:boolean):boolean {
+  const v=high?data[pivotIndex].h:data[pivotIndex].l;
+  for(let j=pivotIndex-left;j<=pivotIndex+right;j++){
+    if(j===pivotIndex) continue;
+    const x=high?data[j].h:data[j].l;
+    if(high ? x>=v : x<=v) return false;
+  }
+  return true;
+}
+function buildFeatures(data:Candle[], cfg:SniperConfig):SniperFeature[] {
+  const ema20=emaSeries(data,20), ema50=emaSeries(data,50);
+  // Build completed 4-hour closes; current incomplete bucket is deliberately excluded.
+  const htfBuckets=new Map<number,Candle>();
+  for(const c of data){
+    const bucket=Math.floor(c.t/14_400_000);
+    const old=htfBuckets.get(bucket);
+    if(old) {old.h=c.h;old.l=c.l;old.c=c.c;old.v+=c.v;}
+    else htfBuckets.set(bucket,{...c});
+  }
+  const htfKeys=[...htfBuckets.keys()].sort((a,b)=>a-b);
+  const htfEma=new Map<number,number>();
+  let htfValue:number|null=null, htfCount=0;
+  for(const key of htfKeys){
+    const close=htfBuckets.get(key)!.c;
+    if(htfValue===null){htfValue=close;htfCount=1;}
+    else {htfValue=close*(2/10)+htfValue*(8/10);htfCount++;}
+    if(htfCount>=9) htfEma.set(key,htfValue);
+  }
+  const out:SniperFeature[]=[];
+  let lastHigh:number|null=null,lastLow:number|null=null,prevHigh:number|null=null,prevLow:number|null=null;
+  let direction:-1|0|1=0,cvd=0,pv=0,pv2=0,vol=0,utcDay=-1;
+  let activeBullMid:number|null=null,activeBearMid:number|null=null;
+  let nyDate="",orbHigh:number|null=null,orbLow:number|null=null,orbReady=false;
+  const deltaValues:number[]=[];
+  for(let i=0;i<data.length;i++){
+    const c=data[i],atr=atrAt(data,i);
+    const day=Math.floor(c.t/86_400_000);
+    if(day!==utcDay){cvd=0;pv=0;pv2=0;vol=0;utcDay=day;}
+    const spread=c.h-c.l;
+    const estimatedDelta=spread>0 ? c.v*((2*c.c-c.h-c.l)/spread) : 0;
+    cvd+=estimatedDelta; deltaValues.push(estimatedDelta);
+    pv+=((c.h+c.l+c.c)/3)*c.v; pv2+=c.v;
+    const vwap=pv2>0?pv/pv2:null;
+    const pivotIndex=i-cfg.pivotRight;
+    let bos=false,choch=false;
+    if(pivotIndex>=cfg.pivotLeft && pivotIndex+cfg.pivotRight===i){
+      if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,true)){
+        prevHigh=lastHigh;lastHigh=data[pivotIndex].h;
+      }
+      if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,false)){
+        prevLow=lastLow;lastLow=data[pivotIndex].l;
+      }
+    }
+    if(lastHigh!==null && c.c>lastHigh && data[i-1]?.c<=lastHigh){
+      choch=direction===-1;bos=!choch;direction=1;
+    } else if(lastLow!==null && c.c<lastLow && data[i-1]?.c>=lastLow){
+      choch=direction===1;bos=!choch;direction=-1;
+    }
+    const tol=atr===null?0:atr*cfg.equalAtrTolerance;
+    const equalHigh=lastHigh!==null&&prevHigh!==null&&Math.abs(lastHigh-prevHigh)<=tol?Math.max(lastHigh,prevHigh):null;
+    const equalLow=lastLow!==null&&prevLow!==null&&Math.abs(lastLow-prevLow)<=tol?Math.min(lastLow,prevLow):null;
+    const sweptLow=equalLow!==null&&c.l<equalLow&&c.c>equalLow;
+    const sweptHigh=equalHigh!==null&&c.h>equalHigh&&c.c<equalHigh;
+    let bullishFvg=false,bearishFvg=false;
+    if(i>=2&&atr!==null){
+      const gapUp=c.l-data[i-2].h, gapDown=data[i-2].l-c.h;
+      const avgVol= i>=cfg.volumeLookback ? data.slice(i-cfg.volumeLookback,i).reduce((s,x)=>s+x.v,0)/cfg.volumeLookback : 0;
+      const volOk=avgVol>0&&data[i-1].v/avgVol>=cfg.minVolumeRatio;
+      bullishFvg=gapUp>=atr*cfg.minFvgAtr&&volOk;
+      bearishFvg=gapDown>=atr*cfg.minFvgAtr&&volOk;
+      if(bullishFvg) activeBullMid=(c.l+data[i-2].h)/2;
+      if(bearishFvg) activeBearMid=(data[i-2].l+c.h)/2;
+      if(activeBullMid!==null&&c.l<=activeBullMid) activeBullMid=null;
+      if(activeBearMid!==null&&c.h>=activeBearMid) activeBearMid=null;
+    }
+    const session=classifySession(c.t);
+    const ny=localClock(c.t,"America/New_York");
+    if(ny.date!==nyDate){nyDate=ny.date;orbHigh=null;orbLow=null;orbReady=false;}
+    if(ny.minute>=570&&ny.minute<630){
+      orbHigh=orbHigh===null?c.h:Math.max(orbHigh,c.h);
+      orbLow=orbLow===null?c.l:Math.min(orbLow,c.l);
+    }
+    if(ny.minute>=630&&orbHigh!==null&&orbLow!==null) orbReady=true;
+    const bucket=Math.floor(c.t/14_400_000);
+    const htfKey=htfKeys.filter(k=>k<bucket).at(-1);
+    const htf=htfKey===undefined?null:htfEma.get(htfKey)??null;
+    const bullishStructure=direction===1&&c.c>(ema20[i]??Infinity);
+    const liquiditySweep=sweptLow;
+    const bullishFvgActive=activeBullMid!==null;
+    const positiveEstimatedDelta=estimatedDelta>0&&cvd>0;
+    const valueAndMtf=vwap!==null&&c.c>vwap&&ema20[i]!==null&&ema50[i]!==null&&ema20[i]!>ema50[i]!&&htf!==null&&c.c>htf;
+    const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta,valueAndMtf};
+    const score=Object.values(factors).filter(Boolean).length;
+    const signal=score>=cfg.scoreThreshold?"BUY":direction===-1&&sweptHigh?"SELL":null;
+    out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
+  }
+  return out;
+}
+function inBlackout(t:number,windows:Array<{start:number;end:number}>):boolean {
+  return windows.some(w=>t>=w.start&&t<=w.end);
+}
+export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConfig>={}):SniperBacktest {
+  const cfg={...DEFAULT_SNIPER_CONFIG,...overrides};
+  validateCandles(candles);
+  if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.rewardRisk>0)) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
+  const features=buildFeatures(candles,cfg);
+  let cash=cfg.initialCapital,qty=0,entry=0,stop=0,target=0,entryTime=0,entryIndex=0,totalFees=0;
+  let maxEquity=cash,maxDd=0,exposureBars=0,rejectedByNews=0,rejectedBySession=0,buySignals=0;
+  const trades:SniperTrade[]=[],equityReturns:number[]=[];
+  const equityAt=(price:number)=>cash+qty*price;
+  for(let i=1;i<candles.length;i++){
+    const prev=candles[i-1],c=candles[i],f=features[i-1];
+    let exited=false;
+    if(qty>0){
+      exposureBars++;
+      const stopHit=c.l<=stop,targetHit=c.h>=target;
+      if(stopHit||targetHit){
+        const raw=stopHit?stop:target;
+        const exitPrice=raw*(1-cfg.slippageRate);
+        const gross=qty*exitPrice,fee=gross*cfg.feeRate;
+        cash+=gross-fee;totalFees+=fee;
+        const netPnl=(exitPrice-entry)*qty-fee-(entry*qty*cfg.feeRate);
+        trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:i-entryIndex,exitReason:stopHit?"stop":"target"});
+        qty=0;exited=true;
+      } else if(f.signal==="SELL"){
+        const exitPrice=c.o*(1-cfg.slippageRate),gross=qty*exitPrice,fee=gross*cfg.feeRate;
+        cash+=gross-fee;totalFees+=fee;
+        const netPnl=(exitPrice-entry)*qty-fee-entry*qty*cfg.feeRate;
+        trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:i-entryIndex,exitReason:"signal"});
+        qty=0;exited=true;
+      }
+    }
+    if(qty===0&&!exited&&f.signal==="BUY"){
+      buySignals++;
+      if(inBlackout(prev.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
+      if(cfg.useSessionFilter&&(f.session==="off")){rejectedBySession++;continue;}
+      const fill=c.o*(1+cfg.slippageRate);
+      const budget=Math.min(cash,cash*cfg.orderFraction);
+      const buyQty=budget/(fill*(1+cfg.feeRate));
+      if(buyQty>0&&f.structure.confirmedPivotLow!==null){
+        const atr=atrAt(candles,i-1);
+        if(atr===null) continue;
+        const candidateStop=Math.min(f.structure.confirmedPivotLow,c.l)-atr*cfg.stopAtrBuffer;
+        const risk=fill-candidateStop;
+        if(risk<=0) continue;
+        const spend=buyQty*fill,fee=spend*cfg.feeRate;
+        cash-=spend+fee;totalFees+=fee;qty=buyQty;entry=fill;stop=candidateStop;target=fill+risk*cfg.rewardRisk;entryTime=c.t;entryIndex=i;
+      }
+    }
+    const equity=equityAt(c.c);
+    maxEquity=Math.max(maxEquity,equity);
+    maxDd=Math.max(maxDd,(maxEquity-equity)/maxEquity*100);
+    if(i>1){const prior=equityAt(prev.c);if(prior>0)equityReturns.push((equity-prior)/prior);}
+  }
+  if(qty>0){
+    const c=candles[candles.length-1],exitPrice=c.c*(1-cfg.slippageRate),gross=qty*exitPrice,fee=gross*cfg.feeRate;
+    cash+=gross-fee;totalFees+=fee;
+    const netPnl=(exitPrice-entry)*qty-fee-entry*qty*cfg.feeRate;
+    trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:candles.length-1-entryIndex,exitReason:"end"});
+    qty=0;
+  }
+  const finalEquity=cash,net=finalEquity-cfg.initialCapital;
+  const wins=trades.filter(t=>t.netPnl>0),losses=trades.filter(t=>t.netPnl<=0);
+  const grossWin=wins.reduce((s,t)=>s+t.netPnl,0),grossLoss=-losses.reduce((s,t)=>s+t.netPnl,0);
+  const mean=equityReturns.reduce((s,x)=>s+x,0)/Math.max(1,equityReturns.length);
+  const variance=equityReturns.reduce((s,x)=>s+(x-mean)**2,0)/Math.max(1,equityReturns.length-1);
+  const sharpe=variance>0?mean/Math.sqrt(variance)*Math.sqrt(365*24*60/cfg.candleMinutes):null;
+  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta is a candle-shape proxy, not aggressor-side order flow.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news."]};
+}
