@@ -1,4 +1,4 @@
-name: Genetic statistical validation
+name: Genetic statistical validation (unfiltered until a verified news calendar is configured)
 
 on:
   push:
@@ -42,8 +42,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Download five years of checksum-verified Binance Spot BTCUSDT 1h archives
         run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
-      - name: Run nested walk-forward, CSCV/PBO, DSR and patience diagnostics
-        run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 64 --generations 8 --min-trades 20 --min-hold 6 --cooldown 6 --seed 20261209 --output reports/genetic-statistical-validation.json
+      - name: Run explicitly unfiltered historical diagnostics (no verified news calendar is available)
+        run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --allow-missing-news-calendar true --population 64 --generations 8 --min-trades 20 --min-hold 6 --cooldown 6 --seed 20261209 --output reports/genetic-statistical-validation.json
       - name: Upload historical research report
         if: always()
         uses: actions/upload-artifact@v4
