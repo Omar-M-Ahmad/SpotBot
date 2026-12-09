@@ -178,8 +178,8 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   let activeBullMid:number|null=null,activeBearMid:number|null=null;
   let bullFvgCreatedAt=-1,bearFvgCreatedAt=-1;
   const cvdHistory:number[]=[];
-  let priorPivotLowPrice:number|null=null,priorPivotLowCvd:number|null=null;
-  let priorPivotHighPrice:number|null=null,priorPivotHighCvd:number|null=null;
+  let priorPivotLowPrice:number|null=null,priorPivotLowCvd:number|null=null,priorPivotLowDay:number|null=null;
+  let priorPivotHighPrice:number|null=null,priorPivotHighCvd:number|null=null,priorPivotHighDay:number|null=null;
   let nyDate="",orbHigh:number|null=null,orbLow:number|null=null,orbReady=false;
   let htfPointer=-1;
   for(let i=0;i<data.length;i++){
@@ -196,15 +196,15 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     if(pivotIndex>=cfg.pivotLeft && pivotIndex+cfg.pivotRight===i){
       if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,true)){
         prevHigh=lastHigh;lastHigh=data[pivotIndex].h;
-        const pivotCvd=cvdHistory[pivotIndex];
-        cvdBearDiv=priorPivotHighPrice!==null&&priorPivotHighCvd!==null&&lastHigh>priorPivotHighPrice&&pivotCvd<priorPivotHighCvd;
-        priorPivotHighPrice=lastHigh;priorPivotHighCvd=pivotCvd;
+        const pivotCvd=cvdHistory[pivotIndex],pivotDay=Math.floor(data[pivotIndex].t/86_400_000);
+        cvdBearDiv=priorPivotHighPrice!==null&&priorPivotHighCvd!==null&&priorPivotHighDay===pivotDay&&lastHigh>priorPivotHighPrice&&pivotCvd<priorPivotHighCvd;
+        priorPivotHighPrice=lastHigh;priorPivotHighCvd=pivotCvd;priorPivotHighDay=pivotDay;
       }
       if(isPivot(data,pivotIndex,cfg.pivotLeft,cfg.pivotRight,false)){
         prevLow=lastLow;lastLow=data[pivotIndex].l;
-        const pivotCvd=cvdHistory[pivotIndex];
-        cvdBullDiv=priorPivotLowPrice!==null&&priorPivotLowCvd!==null&&lastLow<priorPivotLowPrice&&pivotCvd>priorPivotLowCvd;
-        priorPivotLowPrice=lastLow;priorPivotLowCvd=pivotCvd;
+        const pivotCvd=cvdHistory[pivotIndex],pivotDay=Math.floor(data[pivotIndex].t/86_400_000);
+        cvdBullDiv=priorPivotLowPrice!==null&&priorPivotLowCvd!==null&&priorPivotLowDay===pivotDay&&lastLow<priorPivotLowPrice&&pivotCvd>priorPivotLowCvd;
+        priorPivotLowPrice=lastLow;priorPivotLowCvd=pivotCvd;priorPivotLowDay=pivotDay;
       }
     }
     if(lastHigh!==null && c.c>lastHigh && data[i-1]?.c<=lastHigh){
