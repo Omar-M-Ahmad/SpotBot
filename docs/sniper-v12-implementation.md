@@ -13,7 +13,7 @@ The Sniper engine is a deterministic research-only module under `src/lib/researc
 5. **MTF:** this implementation currently uses a completed 4-hour EMA(9) context only. It deliberately does **not** claim parity with the Pine source's full nine-timeframe weighted momentum panel; that exact nine-timeframe weighting is a remaining parity item. An unfinished 4-hour bucket is never exposed to the lower-timeframe decision.
 6. **Sessions/ORB:** IANA timezone session labels for Sydney, Tokyo, London, New York and their London/New York overlap. The New York 09:30–10:30 ORB is only evaluated when candle resolution is 30 minutes or lower. It is intentionally unavailable on 1-hour input.
 7. **Confluence:** six visible binary groups — structure, liquidity sweep, FVG, estimated Delta/CVD divergence, VWAP+MA+MTF, and ORB breakout. The integer score is a rule count, not a probability. The six-factor score is a research adaptation, not a claim of exact Pine score parity.
-8. **Spot strategy and risk:** long-only entries, bearish signal exits, 1% equity risk budget per trade, 20% maximum notional allocation, ATR-buffered structural stop, 2R target, next-candle-open fills, stop-first same-candle policy, fees and slippage on both sides.
+8. **Spot strategy and risk:** long-only entries, bearish signal exits, 1% equity risk budget per trade, 20% maximum notional allocation, ATR-buffered structural stop, 2R target, next-candle-open fills, stop-first same-candle policy, fees and slippage on both sides. Entry records retain session, simple EMA-based regime label and confluence score; reports aggregate results by session and regime.
 
 ## Explicit data limitations
 
