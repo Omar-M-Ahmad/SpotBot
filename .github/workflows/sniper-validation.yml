@@ -1,4 +1,4 @@
-name: Sniper V12 historical Spot diagnostic
+name: Sniper V12 historical Spot session comparison
 
 on:
   pull_request:
@@ -41,13 +41,15 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Download checksum-verified Binance Spot BTCUSDT 1h history
         run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
-      - name: Run fixed-parameter Sniper Spot backtest (unfiltered news diagnostic)
-        run: bun run scripts/run-sniper-backtest.ts --input data/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --output reports/sniper-btcusdt-1h.json
-      - name: Upload reproducible report
+      - name: Run unrestricted baseline (all sessions)
+        run: bun run scripts/run-sniper-backtest.ts --input data/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --output reports/sniper-btcusdt-1h-all-sessions.json
+      - name: Run New York and London/New York overlap only
+        run: bun run scripts/run-sniper-backtest.ts --input data/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --sessions new_york,overlap --output reports/sniper-btcusdt-1h-ny-overlap.json
+      - name: Upload reproducible baseline and filtered reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sniper-v12-btcusdt-spot-1h
-          path: reports/sniper-btcusdt-1h.json
+          name: sniper-v12-btcusdt-1h-session-comparison
+          path: reports/sniper-btcusdt-1h-*.json
           if-no-files-found: error
           retention-days: 30
