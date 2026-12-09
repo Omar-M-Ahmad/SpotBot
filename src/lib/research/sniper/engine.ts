@@ -57,8 +57,12 @@ export interface SniperFeature {
   estimatedCvdBearishDivergence: boolean;
   priceRejectionProxy: boolean;
   vwap: number | null;
+  vwapUpper: number | null;
+  vwapLower: number | null;
+  ema10: number | null;
   ema20: number | null;
   ema50: number | null;
+  ema210: number | null;
   htfEma9: number | null;
   session: SessionName;
   orbHigh: number | null;
@@ -154,7 +158,7 @@ function isPivot(data:Candle[], pivotIndex:number, left:number,right:number, hig
   return true;
 }
 export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIPER_CONFIG):SniperFeature[] {
-  const ema20=emaSeries(data,20), ema50=emaSeries(data,50);
+  const ema10=emaSeries(data,10), ema20=emaSeries(data,20), ema50=emaSeries(data,50), ema210=emaSeries(data,210);
   // Build completed 4-hour closes; current incomplete bucket is deliberately excluded.
   const htfBuckets=new Map<number,Candle>();
   for(const c of data){
@@ -174,7 +178,7 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   }
   const out:SniperFeature[]=[];
   let lastHigh:number|null=null,lastLow:number|null=null,prevHigh:number|null=null,prevLow:number|null=null;
-  let direction:-1|0|1=0,cvd=0,pv=0,pv2=0,utcDay=-1;
+  let direction:-1|0|1=0,cvd=0,pv=0,pvSq=0,pv2=0,utcDay=-1;
   let activeBullMid:number|null=null,activeBearMid:number|null=null;
   let bullFvgCreatedAt=-1,bearFvgCreatedAt=-1;
   const cvdHistory:number[]=[];
@@ -185,12 +189,17 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
   for(let i=0;i<data.length;i++){
     const c=data[i],atr=atrAt(data,i);
     const day=Math.floor(c.t/86_400_000);
-    if(day!==utcDay){cvd=0;pv=0;pv2=0;utcDay=day;}
+    if(day!==utcDay){cvd=0;pv=0;pvSq=0;pv2=0;utcDay=day;}
     const spread=c.h-c.l;
     const estimatedDelta=spread>0 ? c.v*((2*c.c-c.h-c.l)/spread) : 0;
     cvd+=estimatedDelta; cvdHistory.push(cvd);
-    pv+=((c.h+c.l+c.c)/3)*c.v; pv2+=c.v;
+    const typical=(c.h+c.l+c.c)/3;
+    pv+=typical*c.v;pvSq+=typical*typical*c.v;pv2+=c.v;
     const vwap=pv2>0?pv/pv2:null;
+    const vwapVariance=vwap===null?null:Math.max(0,pvSq/pv2-vwap*vwap);
+    const vwapDeviation=vwapVariance===null?null:Math.sqrt(vwapVariance);
+    const vwapUpper=vwap!==null&&vwapDeviation!==null?vwap+2*vwapDeviation:null;
+    const vwapLower=vwap!==null&&vwapDeviation!==null?vwap-2*vwapDeviation:null;
     const pivotIndex=i-cfg.pivotRight;
     let bos=false,choch=false,cvdBullDiv=false,cvdBearDiv=false;
     if(pivotIndex>=cfg.pivotLeft && pivotIndex+cfg.pivotRight===i){
@@ -251,7 +260,7 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta:positiveEstimatedDelta||cvdBullDiv,valueAndMtf,orbBreakout};
     const score=Object.values(factors).filter(Boolean).length;
     const signal=score>=cfg.scoreThreshold?"BUY":((direction===-1&&sweptHigh)||(cvdBearDiv&&ema20[i]!==null&&c.c<ema20[i]!))?"SELL":null;
-    out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,estimatedCvdBullishDivergence:cvdBullDiv,estimatedCvdBearishDivergence:cvdBearDiv,priceRejectionProxy,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
+    out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,estimatedCvdBullishDivergence:cvdBullDiv,estimatedCvdBearishDivergence:cvdBearDiv,priceRejectionProxy,vwap,vwapUpper,vwapLower,ema10:ema10[i],ema20:ema20[i],ema50:ema50[i],ema210:ema210[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
   }
   return out;
 }
