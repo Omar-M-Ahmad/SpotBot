@@ -12,6 +12,7 @@ export interface MultiObjectiveScore {
   profitFactor: number;
   trades: number;
   exposurePct: number;
+  complexity: number;
 }
 
 export interface MultiObjectiveIndividual {
@@ -62,11 +63,12 @@ const OBJECTIVES: (keyof MultiObjectiveScore)[] = [
   "profitFactor",
   "trades",
   "exposurePct",
+  "complexity",
 ];
 
 function values(item: MultiObjectiveIndividual): number[] {
   const o = item.objectives;
-  return [o.adjustedReturnPct, o.returnPct, -o.maxDrawdownPct, o.profitFactor, o.trades, -o.exposurePct];
+  return [o.adjustedReturnPct, o.returnPct, -o.maxDrawdownPct, o.profitFactor, -o.trades, -o.exposurePct, -o.complexity];
 }
 
 function dominates(a: MultiObjectiveIndividual, b: MultiObjectiveIndividual): boolean {
@@ -157,12 +159,13 @@ function scorePopulation(population: StrategyGenome[], evaluate: Evaluator): Mul
       profitFactor: 0,
       trades: 0,
       exposurePct: 100,
+      complexity: Number.MAX_SAFE_INTEGER,
     };
     try {
       const result = evaluate(genome);
       const numbers = Object.values(result);
       if (numbers.every(Number.isFinite) && result.maxDrawdownPct >= 0 &&
-          result.trades >= 0 && result.exposurePct >= 0 && result.exposurePct <= 100) {
+          result.trades >= 0 && result.exposurePct >= 0 && result.exposurePct <= 100 && result.complexity >= 0) {
         objectives = result;
       }
     } catch {

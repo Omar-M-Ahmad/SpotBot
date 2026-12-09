@@ -1,6 +1,7 @@
 import {
   computeGenomeSignals,
   crossoverGenomes,
+  countGenomePredicates,
   evolveStrategies,
   generateInitialPopulation,
   mutateGenome,
@@ -11,6 +12,7 @@ import type { Candle } from "../src/lib/types";
 import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
 import { runGenomeSearch } from "../src/lib/trading/evolution/search";
 import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
+import { blockBootstrapMeanConfidenceInterval, calculateDeflatedSharpeRatio, calculatePboCscv } from "../src/lib/trading/evolution/statistics";
 
 let passed = 0;
 let failed = 0;
@@ -302,6 +304,72 @@ check(
     multiB.evolution.population.map((item) => item.genome.id).join(",") &&
     multiA.evolution.best.genome.id === multiB.evolution.best.genome.id,
   `best=${multiA.evolution.best.genome.id}`,
+);
+
+
+const statisticalReturns = [
+  [0.04, 0.03, -0.01, -0.02, 0.02, 0.01],
+  [0.01, 0.02, 0.03, 0.01, 0.02, 0.03],
+  [-0.02, -0.01, 0.02, 0.04, -0.01, 0.03],
+  [0.03, 0.01, 0.01, 0.02, 0.01, 0.02],
+];
+const pboA = calculatePboCscv(statisticalReturns);
+const pboB = calculatePboCscv(statisticalReturns);
+check(
+  "CSCV enumerates unique complementary splits and returns bounded PBO",
+  pboA.splits === 10 && pboA.pbo >= 0 && pboA.pbo <= 1 &&
+    pboA.logits.length === pboA.splits,
+  `splits=${pboA.splits}, PBO=${pboA.pbo.toFixed(3)}`,
+);
+check(
+  "PBO calculation is deterministic",
+  JSON.stringify(pboA) === JSON.stringify(pboB),
+  "same frozen return matrix gives identical ranks and logits",
+);
+let invalidPboRejected = false;
+try { calculatePboCscv([[1, 2, 3], [1, 2, 3]]); } catch { invalidPboRejected = true; }
+check("PBO rejects invalid odd or undersized slice matrices", invalidPboRejected, "invalid CSCV matrix rejected");
+
+const stableReturns = Array.from({ length: 500 }, (_, i) => 0.001 + Math.sin(i * 0.37) * 0.0002);
+const dsrOne = calculateDeflatedSharpeRatio(stableReturns, 1);
+const dsrMany = calculateDeflatedSharpeRatio(stableReturns, 100);
+check(
+  "Deflated Sharpe is bounded and penalizes multiple trials",
+  dsrOne.deflatedSharpeRatio > dsrMany.deflatedSharpeRatio &&
+    dsrMany.deflatedSharpeRatio >= 0 && dsrMany.deflatedSharpeRatio <= 1 &&
+    dsrMany.expectedMaxSharpe >= dsrOne.expectedMaxSharpe,
+  `DSR one trial=${dsrOne.deflatedSharpeRatio.toFixed(4)}, 100 trials=${dsrMany.deflatedSharpeRatio.toFixed(4)}`,
+);
+let invalidDsrRejected = false;
+try { calculateDeflatedSharpeRatio([0.1, Number.NaN, 0.2], 5); } catch { invalidDsrRejected = true; }
+check("DSR rejects non-finite or insufficient observations", invalidDsrRejected, "invalid return sample rejected");
+
+const bootstrapA = blockBootstrapMeanConfidenceInterval(stableReturns, { blockLength: 8, replications: 200, seed: 44 });
+const bootstrapB = blockBootstrapMeanConfidenceInterval(stableReturns, { blockLength: 8, replications: 200, seed: 44 });
+check(
+  "Moving-block bootstrap confidence interval is deterministic and ordered",
+  bootstrapA.lower95 <= bootstrapA.upper95 &&
+    JSON.stringify(bootstrapA) === JSON.stringify(bootstrapB),
+  `95% CI=[${bootstrapA.lower95.toFixed(6)}, ${bootstrapA.upper95.toFixed(6)}]`,
+);
+check(
+  "Genome complexity counts atomic predicates",
+  countGenomePredicates(first[0]) >= 2 && Number.isInteger(countGenomePredicates(first[0])),
+  `predicates=${countGenomePredicates(first[0])}`,
+);
+
+const patienceBaseline = evaluateGenomeOnCandles(first[0], candles, {
+  initialCapital: 5_000, quoteOrderUsd: 1_000,
+});
+const patientBacktest = evaluateGenomeOnCandles(first[0], candles, {
+  initialCapital: 5_000, quoteOrderUsd: 1_000, minHoldCandles: 4, cooldownCandles: 3,
+});
+check(
+  "Patient execution enforces minimum holding time and cooldown without changing return-series length",
+  patientBacktest.trades <= patienceBaseline.trades &&
+    patientBacktest.trades.every((trade) => trade.exitTime - trade.entryTime >= 4 * 3_600_000) &&
+    patientBacktest.periodReturnsPct.length === candles.length - 1,
+  `baseline trades=${patienceBaseline.trades}, patient trades=${patientBacktest.trades.length}`,
 );
 
 console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);

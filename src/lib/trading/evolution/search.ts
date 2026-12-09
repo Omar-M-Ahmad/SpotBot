@@ -5,7 +5,7 @@ import {
   type MultiObjectiveEvolutionResult,
   type MultiObjectiveScore,
 } from "./multiobjective";
-import { generateInitialPopulation, type EvolutionOptions, type StrategyGenome } from "./genome";
+import { countGenomePredicates, generateInitialPopulation, type EvolutionOptions, type StrategyGenome } from "./genome";
 
 export interface GenomeSearchOptions extends EvolutionOptions {
   populationSize: number;
@@ -16,6 +16,7 @@ export interface GenomeSearchOptions extends EvolutionOptions {
 export interface GenomeSearchResult {
   evolution: MultiObjectiveEvolutionResult;
   bestBacktest: GenomeBacktestResult;
+  trialsEvaluated: number;
 }
 
 /** Reproducible NSGA-II search; the scalar fitness is only a deterministic compatibility rank. */
@@ -42,11 +43,12 @@ export function runGenomeSearch(candles: Candle[], options: GenomeSearchOptions)
         : Math.min(metrics.profitFactor, 5),
       trades: metrics.trades,
       exposurePct: metrics.exposurePct,
+      complexity: countGenomePredicates(genome),
     };
     scoreCache.set(genome.id, objectives);
     return objectives;
   };
   const evolution = evolveStrategiesMultiObjective(initial, evaluate, options);
   const bestBacktest = evaluateGenomeOnCandles(evolution.best.genome, candles, options.backtest);
-  return { evolution, bestBacktest };
+  return { evolution, bestBacktest, trialsEvaluated: scoreCache.size };
 }

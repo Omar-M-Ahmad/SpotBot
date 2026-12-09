@@ -1,4 +1,4 @@
-name: Genetic research validation
+name: Genetic statistical validation
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
       - "src/lib/trading/evolution/**"
       - "scripts/download-binance-klines.ts"
       - "scripts/run-genetic-research.ts"
+      - "docs/phase-3-research.md"
       - "scripts/verify-evolution.ts"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -41,13 +42,13 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Download five years of checksum-verified Binance Spot BTCUSDT 1h archives
         run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
-      - name: Run deterministic multi-objective genetic walk-forward
-        run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 64 --generations 8 --folds 5 --min-trades 20 --seed 20261208 --output reports/genetic-walkforward.json
+      - name: Run nested walk-forward, CSCV/PBO, DSR and patience diagnostics
+        run: bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --population 64 --generations 8 --min-trades 20 --min-hold 6 --cooldown 6 --seed 20261209 --output reports/genetic-statistical-validation.json
       - name: Upload historical research report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: genetic-walkforward-btcusdt-1h
-          path: reports/genetic-walkforward.json
+          name: genetic-statistical-validation-btcusdt-1h
+          path: reports/genetic-statistical-validation.json
           if-no-files-found: warn
           retention-days: 14

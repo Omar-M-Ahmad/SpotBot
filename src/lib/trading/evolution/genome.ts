@@ -541,3 +541,14 @@ export function evolveStrategies(
 
   return { best: scored[0], population: scored, history };
 }
+
+
+/** Number of atomic predicates in both entry and exit rules. */
+export function countGenomePredicates(genome: StrategyGenome): number {
+  const count = (node: RuleNode): number => {
+    if (node.kind === "predicate") return 1;
+    if (node.kind === "not") return count(node.child);
+    return count(node.left) + count(node.right);
+  };
+  return count(genome.buyRule) + count(genome.sellRule);
+}
