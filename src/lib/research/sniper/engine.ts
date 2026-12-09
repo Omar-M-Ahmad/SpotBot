@@ -299,7 +299,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
         const exitPrice=c.o*(1-cfg.slippageRate),gross=qty*exitPrice,fee=gross*cfg.feeRate;
         cash+=gross-fee;totalFees+=fee;
         const netPnl=(exitPrice-entry)*qty-fee-entry*qty*cfg.feeRate;
-        trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:i-entryIndex,exitReason:"signal"});
+        trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:i-entryIndex,entrySession,entryRegime,entryScore,exitReason:"signal"});
         qty=0;exited=true;
       }
     }
@@ -342,7 +342,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     const c=candles[candles.length-1],exitPrice=c.c*(1-cfg.slippageRate),gross=qty*exitPrice,fee=gross*cfg.feeRate;
     cash+=gross-fee;totalFees+=fee;
     const netPnl=(exitPrice-entry)*qty-fee-entry*qty*cfg.feeRate;
-    trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:candles.length-1-entryIndex,exitReason:"end"});
+    trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:candles.length-1-entryIndex,entrySession,entryRegime,entryScore,exitReason:"end"});
     qty=0;
   }
   maxDd=Math.max(maxDd,(maxEquity-cash)/maxEquity*100);
