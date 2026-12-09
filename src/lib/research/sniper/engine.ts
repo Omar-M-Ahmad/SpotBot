@@ -67,6 +67,7 @@ export interface SniperFeature {
     bullishFvg: boolean;
     positiveEstimatedDelta: boolean;
     valueAndMtf: boolean;
+    orbBreakout: boolean;
   };
   signal: "BUY" | "SELL" | null;
 }
@@ -145,7 +146,7 @@ function isPivot(data:Candle[], pivotIndex:number, left:number,right:number, hig
   }
   return true;
 }
-function buildFeatures(data:Candle[], cfg:SniperConfig):SniperFeature[] {
+export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIPER_CONFIG):SniperFeature[] {
   const ema20=emaSeries(data,20), ema50=emaSeries(data,50);
   // Build completed 4-hour closes; current incomplete bucket is deliberately excluded.
   const htfBuckets=new Map<number,Candle>();
@@ -166,17 +167,16 @@ function buildFeatures(data:Candle[], cfg:SniperConfig):SniperFeature[] {
   }
   const out:SniperFeature[]=[];
   let lastHigh:number|null=null,lastLow:number|null=null,prevHigh:number|null=null,prevLow:number|null=null;
-  let direction:-1|0|1=0,cvd=0,pv=0,pv2=0,vol=0,utcDay=-1;
+  let direction:-1|0|1=0,cvd=0,pv=0,pv2=0,utcDay=-1;
   let activeBullMid:number|null=null,activeBearMid:number|null=null;
   let nyDate="",orbHigh:number|null=null,orbLow:number|null=null,orbReady=false;
-  const deltaValues:number[]=[];
   for(let i=0;i<data.length;i++){
     const c=data[i],atr=atrAt(data,i);
     const day=Math.floor(c.t/86_400_000);
     if(day!==utcDay){cvd=0;pv=0;pv2=0;vol=0;utcDay=day;}
     const spread=c.h-c.l;
     const estimatedDelta=spread>0 ? c.v*((2*c.c-c.h-c.l)/spread) : 0;
-    cvd+=estimatedDelta; deltaValues.push(estimatedDelta);
+    cvd+=estimatedDelta;
     pv+=((c.h+c.l+c.c)/3)*c.v; pv2+=c.v;
     const vwap=pv2>0?pv/pv2:null;
     const pivotIndex=i-cfg.pivotRight;
@@ -214,7 +214,7 @@ function buildFeatures(data:Candle[], cfg:SniperConfig):SniperFeature[] {
     const session=classifySession(c.t);
     const ny=localClock(c.t,"America/New_York");
     if(ny.date!==nyDate){nyDate=ny.date;orbHigh=null;orbLow=null;orbReady=false;}
-    if(ny.minute>=570&&ny.minute<630){
+    if(cfg.candleMinutes<=30&&ny.minute>=570&&ny.minute<630){
       orbHigh=orbHigh===null?c.h:Math.max(orbHigh,c.h);
       orbLow=orbLow===null?c.l:Math.min(orbLow,c.l);
     }
@@ -227,7 +227,8 @@ function buildFeatures(data:Candle[], cfg:SniperConfig):SniperFeature[] {
     const bullishFvgActive=activeBullMid!==null;
     const positiveEstimatedDelta=estimatedDelta>0&&cvd>0;
     const valueAndMtf=vwap!==null&&c.c>vwap&&ema20[i]!==null&&ema50[i]!==null&&ema20[i]!>ema50[i]!&&htf!==null&&c.c>htf;
-    const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta,valueAndMtf};
+    const orbBreakout=orbReady&&orbHigh!==null&&c.c>orbHigh;
+    const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta,valueAndMtf,orbBreakout};
     const score=Object.values(factors).filter(Boolean).length;
     const signal=score>=cfg.scoreThreshold?"BUY":direction===-1&&sweptHigh?"SELL":null;
     out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
@@ -241,11 +242,12 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
   const cfg={...DEFAULT_SNIPER_CONFIG,...overrides};
   validateCandles(candles);
   if(!(cfg.feeRate>=0&&cfg.feeRate<0.1&&cfg.slippageRate>=0&&cfg.slippageRate<0.1&&cfg.initialCapital>0&&cfg.orderFraction>0&&cfg.orderFraction<=1&&cfg.rewardRisk>0)) throw new RangeError("Invalid cost, capital, sizing, or reward/risk configuration");
-  const features=buildFeatures(candles,cfg);
+  const features=buildSniperFeatures(candles,cfg);
   let cash=cfg.initialCapital,qty=0,entry=0,stop=0,target=0,entryTime=0,entryIndex=0,totalFees=0;
   let maxEquity=cash,maxDd=0,exposureBars=0,rejectedByNews=0,rejectedBySession=0,buySignals=0;
   const trades:SniperTrade[]=[],equityReturns:number[]=[];
   const equityAt=(price:number)=>cash+qty*price;
+  let previousEquity=cfg.initialCapital;
   for(let i=1;i<candles.length;i++){
     const prev=candles[i-1],c=candles[i],f=features[i-1];
     let exited=false;
@@ -270,7 +272,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     }
     if(qty===0&&!exited&&f.signal==="BUY"){
       buySignals++;
-      if(inBlackout(prev.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
+      if(inBlackout(c.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
       if(cfg.useSessionFilter&&(f.session==="off")){rejectedBySession++;continue;}
       const fill=c.o*(1+cfg.slippageRate);
       const budget=Math.min(cash,cash*cfg.orderFraction);
@@ -288,7 +290,8 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     const equity=equityAt(c.c);
     maxEquity=Math.max(maxEquity,equity);
     maxDd=Math.max(maxDd,(maxEquity-equity)/maxEquity*100);
-    if(i>1){const prior=equityAt(prev.c);if(prior>0)equityReturns.push((equity-prior)/prior);}
+    if(previousEquity>0) equityReturns.push((equity-previousEquity)/previousEquity);
+    previousEquity=equity;
   }
   if(qty>0){
     const c=candles[candles.length-1],exitPrice=c.c*(1-cfg.slippageRate),gross=qty*exitPrice,fee=gross*cfg.feeRate;
@@ -303,5 +306,5 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
   const mean=equityReturns.reduce((s,x)=>s+x,0)/Math.max(1,equityReturns.length);
   const variance=equityReturns.reduce((s,x)=>s+(x-mean)**2,0)/Math.max(1,equityReturns.length-1);
   const sharpe=variance>0?mean/Math.sqrt(variance)*Math.sqrt(365*24*60/cfg.candleMinutes):null;
-  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta is a candle-shape proxy, not aggressor-side order flow.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news."]};
+  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta is a candle-shape proxy, not aggressor-side order flow.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
 }
