@@ -298,7 +298,7 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
       if(f.structure.confirmedPivotLow===null) continue;
       const atr=atrAt(candles,i-1);
       if(atr===null) continue;
-      const candidateStop=Math.min(f.structure.confirmedPivotLow,c.l)-atr*cfg.stopAtrBuffer;
+      const candidateStop=Math.min(f.structure.confirmedPivotLow,prev.l)-atr*cfg.stopAtrBuffer;
       const risk=fill-candidateStop;
       if(risk<=0) continue;
       const maxAllocationQty=(cash*cfg.orderFraction)/(fill*(1+cfg.feeRate));
