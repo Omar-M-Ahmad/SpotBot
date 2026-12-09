@@ -121,16 +121,19 @@ function emaSeries(data: Candle[], period: number): Array<number|null> {
   for(let i=period;i<data.length;i++){value=data[i].c*alpha+value*(1-alpha);out[i]=value;}
   return out;
 }
+const SESSION_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 function localClock(timestamp:number, zone:string):{date:string;minute:number} {
-  const parts=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date(timestamp));
+  let formatter=SESSION_FORMATTERS.get(zone);
+  if(!formatter){formatter=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});SESSION_FORMATTERS.set(zone,formatter);}
+  const parts=formatter.formatToParts(new Date(timestamp));
   const p=Object.fromEntries(parts.map(x=>[x.type,x.value]));
   return {date:`${p.year}-${p.month}-${p.day}`,minute:Number(p.hour)*60+Number(p.minute)};
 }
-export function classifySession(timestamp:number):SessionName {
+export function classifySession(timestamp:number, nyClock?:{date:string;minute:number}):SessionName {
   const sydney=localClock(timestamp,"Australia/Sydney").minute;
   const tokyo=localClock(timestamp,"Asia/Tokyo").minute;
   const london=localClock(timestamp,"Europe/London").minute;
-  const ny=localClock(timestamp,"America/New_York").minute;
+  const ny=(nyClock??localClock(timestamp,"America/New_York")).minute;
   const inRange=(m:number,a:number,b:number)=>m>=a&&m<b;
   const isLondon=inRange(london,8*60,17*60);
   const isNy=inRange(ny,9*60+30,16*60);
@@ -226,8 +229,8 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
       if(activeBullMid!==null&&i>bullFvgCreatedAt&&c.l<=activeBullMid) activeBullMid=null;
       if(activeBearMid!==null&&i>bearFvgCreatedAt&&c.h>=activeBearMid) activeBearMid=null;
     }
-    const session=classifySession(c.t);
     const ny=localClock(c.t,"America/New_York");
+    const session=classifySession(c.t,ny);
     if(ny.date!==nyDate){nyDate=ny.date;orbHigh=null;orbLow=null;orbReady=false;}
     if(cfg.candleMinutes<=30&&ny.minute>=570&&ny.minute<630){
       orbHigh=orbHigh===null?c.h:Math.max(orbHigh,c.h);
@@ -247,7 +250,7 @@ export function buildSniperFeatures(data:Candle[], cfg:SniperConfig=DEFAULT_SNIP
     const orbBreakout=orbReady&&orbHigh!==null&&c.c>orbHigh;
     const factors={bullishStructure,liquiditySweep,bullishFvg:bullishFvgActive||bullishFvg,positiveEstimatedDelta:positiveEstimatedDelta||cvdBullDiv,valueAndMtf,orbBreakout};
     const score=Object.values(factors).filter(Boolean).length;
-    const signal=score>=cfg.scoreThreshold?"BUY":direction===-1&&sweptHigh?"SELL":null;
+    const signal=score>=cfg.scoreThreshold?"BUY":((direction===-1&&sweptHigh)||(cvdBearDiv&&ema20[i]!==null&&c.c<ema20[i]!))?"SELL":null;
     out.push({t:c.t,structure:{direction,bos,choch,confirmedPivotHigh:lastHigh,confirmedPivotLow:lastLow,equalHigh,equalLow,sweptLow,sweptHigh},fvg:{bullish:bullishFvg,bearish:bearishFvg,bullishMid:activeBullMid,bearishMid:activeBearMid,bullishActive:activeBullMid!==null,bearishActive:activeBearMid!==null},estimatedDelta,estimatedCvd:cvd,estimatedCvdBullishDivergence:cvdBullDiv,estimatedCvdBearishDivergence:cvdBearDiv,priceRejectionProxy,vwap,ema20:ema20[i],ema50:ema50[i],htfEma9:htf,session,orbHigh,orbLow,orbReady,score,factors,signal});
   }
   return out;
