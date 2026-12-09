@@ -79,6 +79,7 @@ check("Backtest metrics are finite",Number.isFinite(permissive.returnPct)&&Numbe
 const boundedWindow=runSniperBacktest(data,{scoreThreshold:1,candleMinutes:60,evaluationStartIndex:100,evaluationEndIndex:300});
 check("OOS window uses prior candles only for feature warmup",boundedWindow.dataFrom===data[100].t&&boundedWindow.dataTo===data[299].t,"metrics and equity begin/end exactly at requested OOS bounds");
 check("OOS window return series is bounded",boundedWindow.returnPeriods===200,"200 equally spaced candle-return observations in the selected window");
+check("Buy-and-hold benchmark shares the OOS open boundary",Math.abs(boundedWindow.buyHoldReturnPct-(data[299].c/data[100].o-1)*100)<1e-10,"benchmark starts at the same first-candle open as strategy fills");
 check("Session and regime breakdowns reconcile",permissive.sessionBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length&&permissive.regimeBreakdown.reduce((n,x)=>n+x.trades,0)===permissive.trades.length,"all closed trades classified exactly once");
 const newsBlocked=runSniperBacktest(data,{scoreThreshold:1,blackoutWindows:[{start:data[0].t,end:data[data.length-1].t}]});
 check("High-impact news blackout blocks new entries",newsBlocked.trades.length===0&&newsBlocked.rejectedByNews>0,`rejected=${newsBlocked.rejectedByNews}`);
