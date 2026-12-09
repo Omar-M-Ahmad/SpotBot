@@ -90,7 +90,7 @@ export interface SniperBacktest {
   buyHoldReturnPct: number; maxDrawdownPct: number; trades: SniperTrade[];
   wins: number; losses: number; winRatePct: number; profitFactor: number | null;
   totalFees: number; exposurePct: number; sharpe: number | null;
-  featureCount: number; buySignals: number; rejectedByNews: number;
+  featureCount: number; buySignals: number; rejectedByNews: number; returnPeriods: number;
   rejectedBySession: number; dataFrom: number; dataTo: number;
   sessionBreakdown: Array<{ session: SessionName; trades: number; wins: number; netPnl: number }>;
   regimeBreakdown: Array<{ regime: "bullish" | "bearish" | "range"; trades: number; wins: number; netPnl: number }>;
@@ -305,28 +305,32 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
     }
     if(qty===0&&!exited&&f.signal==="BUY"){
       buySignals++;
-      if(inBlackout(c.t,cfg.blackoutWindows)){rejectedByNews++;continue;}
-      if(cfg.allowedSessions.length>0&&!cfg.allowedSessions.includes(f.session)){rejectedBySession++;continue;}
-      const fill=c.o*(1+cfg.slippageRate);
+      const blockedByNews=inBlackout(c.t,cfg.blackoutWindows);
+      const blockedBySession=cfg.allowedSessions.length>0&&!cfg.allowedSessions.includes(f.session);
+      if(blockedByNews) rejectedByNews++;
+      if(blockedBySession) rejectedBySession++;
       const atr=atrAt(candles,i-1);
-      if(atr===null) continue;
-      const candidateStop=Math.min(f.structure.confirmedPivotLow??prev.l,prev.l)-atr*cfg.stopAtrBuffer;
-      const risk=fill-candidateStop;
-      if(risk<=0) continue;
-      const maxAllocationQty=(cash*cfg.orderFraction)/(fill*(1+cfg.feeRate));
-      const riskBudgetQty=(cash*cfg.riskFraction)/risk;
-      const buyQty=Math.min(maxAllocationQty,riskBudgetQty);
-      if(buyQty>0){
-        const spend=buyQty*fill,fee=spend*cfg.feeRate;
-        cash-=spend+fee;totalFees+=fee;qty=buyQty;entry=fill;stop=candidateStop;target=fill+risk*cfg.rewardRisk;entryTime=c.t;entryIndex=i;entrySession=f.session;entryRegime=f.ema20!==null&&f.ema50!==null?(f.ema20>f.ema50*1.002?"bullish":f.ema20<f.ema50*0.998?"bearish":"range"):"range";entryScore=f.score;
-        const entryBarStopHit=c.l<=stop,entryBarTargetHit=c.h>=target;
-        if(entryBarStopHit||entryBarTargetHit){
-          const rawExit=entryBarStopHit?Math.min(c.o,stop):target;
-          const exitPrice=rawExit*(1-cfg.slippageRate),gross=qty*exitPrice,exitFee=gross*cfg.feeRate;
-          cash+=gross-exitFee;totalFees+=exitFee;
-          const netPnl=(exitPrice-entry)*qty-exitFee-entry*qty*cfg.feeRate;
-          trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:0,entrySession,entryRegime,entryScore,exitReason:entryBarStopHit?"stop":"target"});
-          qty=0;exited=true;
+      if(!blockedByNews&&!blockedBySession&&atr!==null){
+        const fill=c.o*(1+cfg.slippageRate);
+        const candidateStop=Math.min(f.structure.confirmedPivotLow??prev.l,prev.l)-atr*cfg.stopAtrBuffer;
+        const risk=fill-candidateStop;
+        if(risk>0){
+          const maxAllocationQty=(cash*cfg.orderFraction)/(fill*(1+cfg.feeRate));
+          const riskBudgetQty=(cash*cfg.riskFraction)/risk;
+          const buyQty=Math.min(maxAllocationQty,riskBudgetQty);
+          if(buyQty>0){
+            const spend=buyQty*fill,fee=spend*cfg.feeRate;
+            cash-=spend+fee;totalFees+=fee;qty=buyQty;entry=fill;stop=candidateStop;target=fill+risk*cfg.rewardRisk;entryTime=c.t;entryIndex=i;entrySession=f.session;entryRegime=f.ema20!==null&&f.ema50!==null?(f.ema20>f.ema50*1.002?"bullish":f.ema20<f.ema50*0.998?"bearish":"range"):"range";entryScore=f.score;
+            const entryBarStopHit=c.l<=stop,entryBarTargetHit=c.h>=target;
+            if(entryBarStopHit||entryBarTargetHit){
+              const rawExit=entryBarStopHit?Math.min(c.o,stop):target;
+              const exitPrice=rawExit*(1-cfg.slippageRate),gross=qty*exitPrice,exitFee=gross*cfg.feeRate;
+              cash+=gross-exitFee;totalFees+=exitFee;
+              const netPnl=(exitPrice-entry)*qty-exitFee-entry*qty*cfg.feeRate;
+              trades.push({entryTime,exitTime:c.t,entryPrice:entry,exitPrice,quantity:qty,netPnl,returnPct:netPnl/(entry*qty)*100,barsHeld:0,entrySession,entryRegime,entryScore,exitReason:entryBarStopHit?"stop":"target"});
+              qty=0;exited=true;
+            }
+          }
         }
       }
     }
@@ -353,5 +357,5 @@ export function runSniperBacktest(candles:Candle[], overrides:Partial<SniperConf
   const sharpe=variance>0?mean/Math.sqrt(variance)*Math.sqrt(365*24*60/cfg.candleMinutes):null;
   const sessionBreakdown=(["sydney","asia","london","new_york","overlap","off"] as SessionName[]).map(session=>{const group=trades.filter(t=>t.entrySession===session);return {session,trades:group.length,wins:group.filter(t=>t.netPnl>0).length,netPnl:group.reduce((sum,t)=>sum+t.netPnl,0)};});
   const regimeBreakdown=(["bullish","bearish","range"] as const).map(regime=>{const group=trades.filter(t=>t.entryRegime===regime);return {regime,trades:group.length,wins:group.filter(t=>t.netPnl>0).length,netPnl:group.reduce((sum,t)=>sum+t.netPnl,0)};});
-  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,sessionBreakdown,regimeBreakdown,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta/CVD and divergence are candle-shape proxies, not aggressor-side order flow.", "Position sizing uses 1% equity risk per trade, capped at 20% notional allocation.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.", "FVG midpoint mitigation is evaluated only after the gap-creation candle closes.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "An empty allowedSessions list allows all session labels; a non-empty list restricts new entries only.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
+  return {initialCapital:cfg.initialCapital,finalEquity,returnPct:net/cfg.initialCapital*100,buyHoldReturnPct:(candles.at(-1)!.c/candles[0].c-1)*100,maxDrawdownPct:maxDd,trades,wins:wins.length,losses:losses.length,winRatePct:trades.length?wins.length/trades.length*100:0,profitFactor:grossLoss>0?grossWin/grossLoss:grossWin>0?null:0,totalFees,exposurePct:exposureBars/candles.length*100,sharpe,featureCount:features.length,buySignals,rejectedByNews,rejectedBySession,returnPeriods:equityReturns.length,dataFrom:candles[0].t,dataTo:candles.at(-1)!.t,sessionBreakdown,regimeBreakdown,assumptions:["Closed candles only; signal at close, fill at next candle open.","Long-only Spot accounting; bearish signals never open shorts.","Estimated OHLCV delta/CVD and divergence are candle-shape proxies, not aggressor-side order flow.", "Position sizing uses 1% equity risk per trade, capped at 20% notional allocation.","MTF uses completed 4-hour buckets only; current incomplete bucket is excluded.","Stop-first policy when stop and target are both touched in one candle.", "FVG midpoint mitigation is evaluated only after the gap-creation candle closes.","Single full-position exit at stop, target, bearish signal, or final close; no partial TP fills.","Fees and slippage are charged on entry and exit.","News blackout timestamps are supplied externally; an empty list means unfiltered news.", "An empty allowedSessions list allows all session labels; a non-empty list restricts new entries only.", "ORB is evaluated only for candle intervals <=30m; 1h candles cannot resolve the 09:30 New York opening range."]};
 }
