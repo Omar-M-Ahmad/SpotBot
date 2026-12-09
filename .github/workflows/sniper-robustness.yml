@@ -1,17 +1,6 @@
 name: Sniper V12 robustness and out-of-sample validation
 
 on:
-  push:
-    branches: [research/robustness-oos]
-    paths:
-      - "src/lib/research/sniper/**"
-      - "scripts/run-sniper-backtest.ts"
-      - "scripts/run-sniper-walk-forward.ts"
-      - "scripts/download-binance-klines.ts"
-      - "scripts/verify-sniper.ts"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - ".github/workflows/sniper-robustness.yml"
   pull_request:
     branches: [main]
     paths:
