@@ -13,8 +13,8 @@ for(let i=2;i<process.argv.length;i++){
 const input=resolve(args.input??"data/BTCUSDT_1h.csv");
 const output=resolve(args.output??"reports/sniper-btcusdt-1h.json");
 const interval=args.interval??"1h";
-const candleMinutes=interval==="1h"?60:interval==="15m"?15:interval==="5m"?5:NaN;
-if(!Number.isFinite(candleMinutes)) throw new Error("Supported intervals: 5m, 15m, 1h");
+const candleMinutes=interval==="1h"?60:interval==="30m"?30:interval==="15m"?15:interval==="5m"?5:NaN;
+if(!Number.isFinite(candleMinutes)) throw new Error("Supported intervals: 5m, 15m, 30m, 1h");
 const raw=await readFile(input,"utf8");
 const lines=raw.trim().split(/\r?\n/);
 const rows=lines[0].toLowerCase().includes("timestamp")?lines.slice(1):lines;
