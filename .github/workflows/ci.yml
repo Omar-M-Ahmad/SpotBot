@@ -52,5 +52,7 @@ jobs:
         run: pnpm test:research
       - name: Risk engine regression tests
         run: pnpm test:risk
+      - name: Genetic strategy evolution regression tests
+        run: pnpm test:evolution
       - name: Production build
         run: pnpm build

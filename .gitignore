@@ -43,3 +43,7 @@ download/
 # التغطية والاختبارات المؤقتة
 coverage/
 .nyc_output/
+
+# Historical research data and generated experiment reports (never commit market datasets)
+data/*.csv
+reports/genetic-walkforward.json

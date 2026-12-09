@@ -1,0 +1,308 @@
+import {
+  computeGenomeSignals,
+  crossoverGenomes,
+  evolveStrategies,
+  generateInitialPopulation,
+  mutateGenome,
+  validateRule,
+  type RuleNode,
+} from "../src/lib/trading/evolution/genome";
+import type { Candle } from "../src/lib/types";
+import { evaluateGenomeOnCandles } from "../src/lib/trading/evolution/backtest";
+import { runGenomeSearch } from "../src/lib/trading/evolution/search";
+import { runGenomeWalkForwardOnCandles } from "../src/lib/trading/evolution/walkforward";
+
+let passed = 0;
+let failed = 0;
+
+function check(name: string, ok: boolean, detail: string): void {
+  if (ok) {
+    passed++;
+    console.log(`PASS — ${name} (${detail})`);
+  } else {
+    failed++;
+    console.error(`FAIL — ${name} (${detail})`);
+  }
+}
+
+function synthCandles(count: number): Candle[] {
+  let price = 100;
+  let state = 123456;
+  const candles: Candle[] = [];
+  for (let i = 0; i < count; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const noise = (state / 0x1_0000_0000 - 0.5) * 0.018;
+    const open = price;
+    price = Math.max(1, price * (1 + 0.0004 + noise));
+    const close = price;
+    candles.push({
+      t: 1_700_000_000_000 + i * 3_600_000,
+      o: open,
+      h: Math.max(open, close) * 1.003,
+      l: Math.min(open, close) * 0.997,
+      c: close,
+      v: 1_000 + i,
+    });
+  }
+  return candles;
+}
+
+console.log("\n=== Evolution engine: safe DSL and deterministic genetics ===");
+
+const first = generateInitialPopulation(64, 20261208);
+const repeated = generateInitialPopulation(64, 20261208);
+check(
+  "Seeded population is reproducible",
+  first.map((g) => g.id).join(",") === repeated.map((g) => g.id).join(","),
+  "same seed produces identical ordered genomes",
+);
+check(
+  "Initial population has structural diversity",
+  new Set(first.map((g) => g.id)).size === 64,
+  "64 unique genomes out of 64",
+);
+
+const invalidRule = {
+  kind: "predicate",
+  feature: "arbitrary_code",
+  period: 999,
+  operator: "exec",
+  threshold: Number.NaN,
+} as unknown as RuleNode;
+check(
+  "DSL rejects unsupported operators, features and unsafe values",
+  validateRule(invalidRule).length >= 4,
+  "invalid feature / period / operator / threshold rejected",
+);
+
+const mutated = mutateGenome(first[0], 98765);
+const crossed = crossoverGenomes(first[0], first[1], 54321);
+check(
+  "Mutation creates a valid descendant",
+  validateRule(mutated.buyRule).length === 0 &&
+    validateRule(mutated.sellRule).length === 0 &&
+    mutated.parentIds.includes(first[0].id),
+  `child=${mutated.id}`,
+);
+check(
+  "Crossover preserves valid rules and both parent links",
+  validateRule(crossed.buyRule).length === 0 &&
+    validateRule(crossed.sellRule).length === 0 &&
+    crossed.parentIds.length === 2,
+  `parents=${crossed.parentIds.length}`,
+);
+
+const candles = synthCandles(260);
+const candidate = first[7];
+const full = computeGenomeSignals(candidate, candles);
+const prefix = computeGenomeSignals(candidate, candles.slice(0, 190));
+const prefixMatches = prefix.signals.every((signal, index) => signal === full.signals[index]);
+check(
+  "Appending future candles does not rewrite historical signals",
+  prefixMatches,
+  "190-candle prefix matches the same prefix of the 260-candle run",
+);
+check(
+  "Signal counters reconcile with generated signals",
+  full.buyCount === full.signals.filter((s) => s === "BUY").length &&
+    full.sellCount === full.signals.filter((s) => s === "SELL").length,
+  `BUY=${full.buyCount}, SELL=${full.sellCount}`,
+);
+
+let chronologyRejected = false;
+try {
+  computeGenomeSignals(candidate, [candles[0], candles[0]]);
+} catch {
+  chronologyRejected = true;
+}
+check("Duplicate/non-chronological candles are rejected", chronologyRejected, "strictly increasing timestamps required");
+
+const baselineBacktest = evaluateGenomeOnCandles(candidate, candles, {
+  initialCapital: 10_000,
+  quoteOrderUsd: 2_000,
+  feeRate: 0.001,
+  slippageRate: 0.0005,
+});
+check(
+  "Genome backtest returns finite, fee-aware portfolio metrics",
+  Number.isFinite(baselineBacktest.metrics.finalEquity) &&
+    Number.isFinite(baselineBacktest.metrics.maxDrawdownPct) &&
+    baselineBacktest.metrics.totalFees >= 0 &&
+    baselineBacktest.metrics.finalEquity >= 0,
+  `return=${baselineBacktest.metrics.returnPct.toFixed(3)}%, fees=${baselineBacktest.metrics.totalFees.toFixed(4)}`,
+);
+check(
+  "Genome backtest declares next-candle-open execution",
+  baselineBacktest.executionModel === "closed-candle signal, next-candle open fill",
+  baselineBacktest.executionModel,
+);
+const oosOnly = evaluateGenomeOnCandles(candidate, candles, { evaluationStartIndex: 190 });
+check(
+  "OOS evaluation excludes all pre-test portfolio trades",
+  oosOnly.trades.every((trade) => trade.entryTime >= candles[190].t && trade.exitTime >= candles[190].t),
+  `OOS trades=${oosOnly.trades.length}, start=${candles[190].t}`,
+);
+
+const fitness = (genome: (typeof first)[number]): number =>
+  evaluateGenomeOnCandles(genome, candles).fitness;
+const searchPopulation = first.slice(0, 24);
+const options = {
+  generations: 3,
+  eliteCount: 3,
+  mutationRate: 0.8,
+  crossoverRate: 0.75,
+  tournamentSize: 3,
+  seed: 20261208,
+};
+const evolutionA = evolveStrategies(searchPopulation, fitness, options);
+const evolutionB = evolveStrategies(searchPopulation, fitness, options);
+check(
+  "Evolution preserves population size and records each generation",
+  evolutionA.population.length === 24 && evolutionA.history.length === 4,
+  `population=${evolutionA.population.length}, generations=${evolutionA.history.length - 1}`,
+);
+check(
+  "Evolution is deterministic for a fixed seed",
+  evolutionA.population.map((x) => x.genome.id).join(",") ===
+    evolutionB.population.map((x) => x.genome.id).join(",") &&
+    evolutionA.best.fitness === evolutionB.best.fitness,
+  "same initial population and seed produce identical result",
+);
+check(
+  "Elite preservation does not reduce best fitness",
+  evolutionA.history.every((item, index, history) =>
+    index === 0 || item.bestFitness >= history[index - 1].bestFitness
+  ),
+  `initial=${evolutionA.history[0].bestFitness}, final=${evolutionA.history.at(-1)?.bestFitness}`,
+);
+check(
+  "Final generation retains multiple distinct genomes",
+  evolutionA.history.at(-1)!.uniqueGenomes >= 2,
+  `unique=${evolutionA.history.at(-1)!.uniqueGenomes}`,
+);
+
+let invalidFitnessHandled = false;
+const badFitness = evolveStrategies(first.slice(0, 8), () => Number.NaN, {
+  generations: 1,
+  seed: 17,
+});
+invalidFitnessHandled = badFitness.population.every((item) => item.fitness === Number.NEGATIVE_INFINITY);
+check("Non-finite fitness cannot become a winner", invalidFitnessHandled, "NaN fitness mapped to negative infinity");
+
+let invalidEvolutionConfigRejected = false;
+try {
+  evolveStrategies(searchPopulation, fitness, {
+    generations: 1,
+    seed: 1,
+    eliteCount: Number.NaN,
+  });
+} catch {
+  invalidEvolutionConfigRejected = true;
+}
+check("Invalid evolutionary parameters are rejected", invalidEvolutionConfigRejected, "NaN eliteCount rejected");
+
+const integratedSearch = runGenomeSearch(candles, {
+  populationSize: 16,
+  generations: 2,
+  seed: 71,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+check(
+  "End-to-end evolution search returns its best candidate and backtest",
+  integratedSearch.bestBacktest.genomeId === integratedSearch.evolution.best.genome.id &&
+    integratedSearch.evolution.population.length === 16 &&
+    Number.isFinite(integratedSearch.bestBacktest.fitness),
+  `best=${integratedSearch.bestBacktest.genomeId}, fitness=${integratedSearch.bestBacktest.fitness.toFixed(3)}`,
+);
+
+const multiA = runGenomeSearch(candles, {
+  populationSize: 16,
+  generations: 2,
+  seed: 20261208,
+  minTrades: 4,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+const multiB = runGenomeSearch(candles, {
+  populationSize: 16,
+  generations: 2,
+  seed: 20261208,
+  minTrades: 4,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+
+const wf = runGenomeWalkForwardOnCandles(candles, {
+  folds: 2,
+  initialTrainFraction: 0.5,
+  populationSize: 8,
+  generations: 1,
+  seed: 909,
+  backtest: { initialCapital: 5_000, quoteOrderUsd: 1_000 },
+});
+check(
+  "Genetic walk-forward selects only on the past and evaluates later folds",
+  wf.folds.length === 2 && wf.folds.every((fold) =>
+    fold.trainTo < fold.testFrom &&
+    fold.testFrom <= fold.testTo &&
+    Number.isFinite(fold.trainFitness) &&
+    Number.isFinite(fold.oos.returnPct)
+  ),
+  `folds=${wf.folds.length}, OOS trades=${wf.aggregate.totalOosTrades}`,
+);
+check(
+  "Walk-forward aggregate reconciles fold counts and worst-case metrics",
+  wf.aggregate.folds === 2 &&
+    wf.aggregate.positiveFolds <= 2 &&
+    wf.aggregate.worstFoldReturnPct === Math.min(...wf.folds.map((fold) => fold.oos.returnPct)) &&
+    wf.aggregate.worstFoldDrawdownPct === Math.max(...wf.folds.map((fold) => fold.oos.maxDrawdownPct)),
+  `positive folds=${wf.aggregate.positiveFolds}/2`,
+);
+
+check(
+  "Walk-forward records the selected multi-objective training profile",
+  wf.folds.every((fold) =>
+    Number.isFinite(fold.trainObjectives.adjustedReturnPct) &&
+    fold.trainObjectives.maxDrawdownPct >= 0 &&
+    fold.trainObjectives.trades >= 0
+  ),
+  `folds=${wf.folds.length} include objective vectors`,
+);
+
+check(
+  "Walk-forward compares every OOS fold with its buy-and-hold benchmark",
+  Number.isFinite(wf.aggregate.benchmarkMeanReturnPct) &&
+    Number.isFinite(wf.aggregate.benchmarkCombinedReturnPct) &&
+    wf.aggregate.benchmarkOutperformanceFolds === wf.folds.filter((fold) => fold.oos.returnPct > fold.oos.benchmarkPct).length,
+  `strategy beat benchmark in ${wf.aggregate.benchmarkOutperformanceFolds}/${wf.aggregate.folds} folds`,
+);
+
+check(
+  "Multi-objective search explicitly penalizes genomes below the minimum training trade count",
+  multiA.evolution.population.every((item) =>
+    item.objectives.trades >= 4 || item.objectives.adjustedReturnPct < -900
+  ),
+  `trade-floor violations penalized; floor=4`,
+);
+check(
+  "Walk-forward records whether each selected genome met the training sample floor",
+  wf.folds.every((fold) => fold.trainingTradeFloorMet === (fold.trainObjectives.trades >= 20)) &&
+    wf.aggregate.trainingTradeFloorMetFolds === wf.folds.filter((fold) => fold.trainingTradeFloorMet).length,
+  `floor met in ${wf.aggregate.trainingTradeFloorMetFolds}/${wf.aggregate.folds} folds`,
+);
+
+check(
+  "Multi-objective evolution produces a valid Pareto front",
+  multiA.evolution.paretoFront.length > 0 &&
+    multiA.evolution.paretoFront.every((item) => item.rank === 0) &&
+    multiA.evolution.best.rank === 0,
+  `front=${multiA.evolution.paretoFront.length}, population=${multiA.evolution.population.length}`,
+);
+check(
+  "Multi-objective evolution is reproducible for a fixed seed",
+  multiA.evolution.population.map((item) => item.genome.id).join(",") ===
+    multiB.evolution.population.map((item) => item.genome.id).join(",") &&
+    multiA.evolution.best.genome.id === multiB.evolution.best.genome.id,
+  `best=${multiA.evolution.best.genome.id}`,
+);
+
+console.log(`\nEvolution checks: ${passed} passed / ${failed} failed`);
+process.exitCode = failed > 0 ? 1 : 0;
