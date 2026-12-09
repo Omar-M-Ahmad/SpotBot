@@ -26,10 +26,10 @@ export async function GET(req: NextRequest) {
       const equity = (cfg?.balanceQuote ?? 0) + (cfg?.positionQty ?? 0) * price;
       const startOfDay = new Date();
       startOfDay.setUTCHours(0, 0, 0, 0);
-      const pnlToday = await db.trade.aggregate({
-        where: { botId: "main", side: "SELL", createdAt: { gte: startOfDay } },
-        _sum: { pnl: true },
-      });
+      const baselineId = `daily_equity_baseline:main:${startOfDay.toISOString().slice(0, 10)}`;
+      const baselineRow = await db.systemState.findUnique({ where: { id: baselineId } });
+      const storedBaseline = Number(baselineRow?.value);
+      const dayStartEquity = Number.isFinite(storedBaseline) && storedBaseline > 0 ? storedBaseline : equity;
       const peak = await db.equitySnapshot.findFirst({
         where: { botId: "main" },
         orderBy: { equity: "desc" },
@@ -42,7 +42,8 @@ export async function GET(req: NextRequest) {
         balanceQuote: cfg?.balanceQuote ?? 0,
         positionQty: cfg?.positionQty ?? 0,
         equity,
-        realizedPnlToday: pnlToday._sum.pnl ?? 0,
+        dailyPnlToday: equity - dayStartEquity,
+        dailyStartEquity: dayStartEquity,
         peakEquity: Math.max(peak?.equity ?? 0, equity),
       });
     } catch {
