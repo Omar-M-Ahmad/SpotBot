@@ -61,3 +61,20 @@ export function evaluateSpotBuyGuard(input: SpotBuyGuardInput): SpotBuyGuardResu
   }
   return { allowed: true, maxQuoteBudget };
 }
+
+
+/**
+ * Re-check the emergency stop from inside the same database transaction that
+ * commits a paper fill. This closes the gap between the tick-level risk check
+ * and the final portfolio mutation.
+ */
+export async function isKillSwitchActive(
+  reader: {
+    systemState: {
+      findUnique(args: { where: { id: string } }): Promise<{ value: string } | null>;
+    };
+  },
+): Promise<boolean> {
+  const state = await reader.systemState.findUnique({ where: { id: "kill_switch" } });
+  return state?.value === "ON";
+}

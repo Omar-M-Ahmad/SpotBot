@@ -1,4 +1,4 @@
-import { evaluateSpotBuyGuard } from "../src/lib/trading/executionGuard";
+import { evaluateSpotBuyGuard, isKillSwitchActive } from "../src/lib/trading/executionGuard";
 
 let passed = 0;
 let failed = 0;
@@ -11,6 +11,21 @@ function check(name: string, condition: boolean): void {
     console.error(`FAIL — ${name}`);
   }
 }
+
+const killSwitchOn = await isKillSwitchActive({
+  systemState: { findUnique: async () => ({ value: "ON" }) },
+});
+check("Emergency stop blocks execution at the transaction boundary", killSwitchOn);
+
+const killSwitchOff = await isKillSwitchActive({
+  systemState: { findUnique: async () => ({ value: "OFF" }) },
+});
+check("Execution is not blocked when emergency stop is OFF", !killSwitchOff);
+
+const missingKillSwitch = await isKillSwitchActive({
+  systemState: { findUnique: async () => null },
+});
+check("Missing emergency-stop record defaults to not active", !missingKillSwitch);
 
 const base = {
   cash: 8_000,
