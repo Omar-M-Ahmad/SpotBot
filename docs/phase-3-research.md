@@ -72,7 +72,7 @@
 - تعتمد الجلسات على IANA time zones، فتتغير تلقائياً مع التوقيت الصيفي البريطاني والأمريكي. النوافذ الزمنية الحالية تقريبية لقياس نشاط لندن ونيويورك، ولا تتضمن تقويم العطلات الرسمية.
 - تُولد الميزات الزمنية بوتيرة أقل من ميزات السعر للحد من الإفراط في ملاءمة التقويم.
 - يمكن تقييد الدخول عبر `--session-filter all|sydney|asia|london|new_york|overlap`. نوافذ الجلسات تقريبية لقياس نشاط السوق وليست ساعات افتتاح رسمية؛ سيدني 07:00-16:00، طوكيو 09:00-18:00، لندن 08:00-17:00، ونيويورك 09:30-16:00 بالتوقيت المحلي لكل مدينة. IANA تتولى DST تلقائياً. إشارات الخروج تظل مسموحة خارج الجلسة.
-- يجب تمرير تقويم تاريخي موثق عبر `--events` بصيغة `timestamp_utc,impact,event` مع عمودين اختياريين `before_minutes,after_minutes` لتوسيع نافذة الانتخابات أو الأحداث الممتدة. يرفض مشغل البحث التنفيذ دون تقويم، إلا إذا صُرّح صراحةً بـ`--allow-missing-news-calendar true` لتجربة استكشافية غير معدلة بالأخبار. تُحجب الإدخالات التي تتقاطع شمعتها مع نافذة خبر عالي التأثير؛ لا تُحذف الشموع من المؤشرات أو سلسلة المحفظة. أي سجل حدث تالف يؤدي إلى فشل مغلق بدلاً من تجاهله.
+- يجب تمرير تقويم تاريخي موثق عبر `--events` بصيغة `timestamp_utc,impact,event` مع عمودين اختياريين `before_minutes,after_minutes` لتوسيع نافذة الانتخابات أو الأحداث الممتدة، إضافة إلى `--news-calendar-source` و`--news-calendar-from` و`--news-calendar-to` بتوقيت UTC صريح. يرفض المحرك أي تقويم لا يعلن تغطية كامل تاريخ الشموع حتى نهاية آخر شمعة. يرفض مشغل البحث التنفيذ دون تقويم، إلا إذا صُرّح صراحةً بـ`--allow-missing-news-calendar true` لتجربة استكشافية غير معدلة بالأخبار. تُحجب الإدخالات التي تتقاطع شمعتها مع نافذة خبر عالي التأثير؛ لا تُحذف الشموع من المؤشرات أو سلسلة المحفظة. أي سجل حدث تالف يؤدي إلى فشل مغلق بدلاً من تجاهله.
 - لا يوجد تقويم أخبار تاريخي موثق مرفق بالمستودع حالياً؛ لذلك لا يجوز الادعاء بأن الاختبارات السابقة استبعدت الأخبار. كما أن فرض وجود ملف لا يثبت اكتماله أو صحة مصدره؛ يجب توثيق المصدر والتغطية الزمنية والمنطقة/العملة لكل حدث قبل اعتماد النتائج. الانتخابات والأحداث غير المجدولة تحتاج سجلاً تاريخياً موثقاً مستقلاً.
 - تُجمع عوائد DSR حسب أيام UTC الفعلية، ولا تدخل الأيام الجزئية أو التي لا تحتوي 24 شمعة ساعة كاملة في العينة.
 
@@ -91,7 +91,7 @@
 
 ```bash
 bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
-bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --events data/news/events.csv --population 64 --generations 8 --min-trades 20 --min-hold 6 --cooldown 6 --seed 20261209 --session-filter all
+bun run scripts/run-genetic-research.ts --input data/BTCUSDT_1h.csv --events data/news/events.csv --news-calendar-source "Trading Economics" --news-calendar-from 2021-12-01T00:00:00Z --news-calendar-to 2026-12-01T01:00:00Z --population 64 --generations 8 --min-trades 20 --min-hold 6 --cooldown 6 --seed 20261209 --session-filter all
 # Optional: pass a timestamped, point-in-time event calendar.
 # --news-before-minutes 30 --news-after-minutes 30
 # For an explicitly unfiltered exploratory run only, add: --allow-missing-news-calendar true
