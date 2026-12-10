@@ -1,0 +1,67 @@
+# Free-tier PostgreSQL backup.
+# One-time setup:
+# GitHub repository -> Settings -> Secrets and variables -> Actions
+# Add repository secret SUPABASE_DB_URL using the Supabase Session Pooler
+# connection URI (port 5432). Never commit or paste this value into chat.
+#
+# Backups are stored as GitHub Actions artifacts for 30 days. This is a
+# best-effort free-tier backup, not a substitute for an independent backup
+# service or a tested restore procedure.
+
+name: SpotBot Free Database Backup
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spotbot-database-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check backup secret configuration
+        id: config
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "${SUPABASE_DB_URL:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SUPABASE_DB_URL is not configured; no database backup was created."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create PostgreSQL 17 logical backup
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p backups
+          BACKUP_FILE="backups/spotbot-postgres-$(date -u +%Y%m%dT%H%M%SZ).dump"
+          docker run --rm \
+            --env SUPABASE_DB_URL \
+            postgres:17-alpine \
+            sh -c 'exec pg_dump --dbname="$SUPABASE_DB_URL" --no-owner --no-acl --format=custom' \
+            > "$BACKUP_FILE"
+          test -s "$BACKUP_FILE"
+          sha256sum "$BACKUP_FILE" > "$BACKUP_FILE.sha256"
+          echo "Backup created: $BACKUP_FILE"
+          ls -lh "$BACKUP_FILE" "$BACKUP_FILE.sha256"
+
+      - name: Store backup artifact
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotbot-postgres-backup-${{ github.run_number }}
+          path: backups/
+          if-no-files-found: error
+          retention-days: 30
