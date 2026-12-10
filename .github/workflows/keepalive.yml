@@ -15,9 +15,13 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - name: Wake Render and verify PostgreSQL
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --max-time 40 --retry 2 --retry-delay 5 "https://spotbot.onrender.com/api/health"
+          HEALTH_URL="https://spotbot-xsui.onrender.com/api/health"
+          echo "Checking SpotBot health endpoint: ${HEALTH_URL}"
+          curl --fail --silent --show-error --max-time 60 --retry 2 --retry-delay 5 --retry-all-errors "${HEALTH_URL}"
+          echo
+          echo "Health check passed."
