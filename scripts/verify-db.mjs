@@ -1,20 +1,11 @@
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 
-const configuredUrl = process.env.DATABASE_URL || "file:../db/ci.db";
-let databaseUrl = configuredUrl;
-if (configuredUrl.startsWith("file:")) {
-  const raw = configuredUrl.slice("file:".length);
-  const queryIndex = raw.indexOf("?");
-  const rawPath = queryIndex >= 0 ? raw.slice(0, queryIndex) : raw;
-  const query = queryIndex >= 0 ? raw.slice(queryIndex) : "";
-  databaseUrl = `${pathToFileURL(path.resolve(process.cwd(), "prisma", rawPath)).href}${query}`;
-}
-
-const adapter = new PrismaBetterSqlite3({ url: databaseUrl }, { timestampFormat: "unixepoch-ms" });
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) throw new Error("DATABASE_URL is required for PostgreSQL regression tests.");
+const adapter = new PrismaPg({ connectionString, max: 4 });
 const db = new PrismaClient({ adapter });
+
 let passed = 0;
 let failed = 0;
 

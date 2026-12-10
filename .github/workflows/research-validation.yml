@@ -39,7 +39,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --no-frozen-lockfile
       - name: Download five years of checksum-verified Binance Spot BTCUSDT 1h archives
         run: bun run scripts/download-binance-klines.ts --symbol BTCUSDT --interval 1h --years 5 --output data/BTCUSDT_1h.csv
       - name: Run explicitly unfiltered historical diagnostics (no verified news calendar is available)

@@ -1,15 +1,21 @@
-import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
-import { resolveDatabaseUrl } from "./databaseUrl";
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
 };
 
-const adapter = new PrismaBetterSqlite3(
-  { url: resolveDatabaseUrl() },
-  { timestampFormat: "unixepoch-ms" },
-);
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  throw new Error("DATABASE_URL must be configured with the Supabase PostgreSQL connection string.");
+}
+
+const adapter = new PrismaPg({
+  connectionString,
+  max: 5,
+  connectionTimeoutMillis: 10_000,
+  idleTimeoutMillis: 10_000,
+});
 
 export const db =
   globalForPrisma.prisma ??

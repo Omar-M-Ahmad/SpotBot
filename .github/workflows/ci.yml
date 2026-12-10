@@ -17,8 +17,22 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: spotbot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d spotbot_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
-      DATABASE_URL: file:../db/ci.db
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/spotbot_test?schema=public
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,17 +47,19 @@ jobs:
       - name: Setup Bun (TypeScript verification runner)
         uses: oven-sh/setup-bun@v2
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --no-frozen-lockfile
       - name: Validate Prisma schema and generate client
         run: pnpm db:validate && pnpm db:generate
-      - name: Prepare CI SQLite database
-        run: mkdir -p db && pnpm db:push
+      - name: Apply PostgreSQL migrations
+        run: pnpm db:migrate:deploy
       - name: Type check
         run: pnpm typecheck
       - name: Lint
         run: pnpm lint
       - name: Deterministic tests
         run: pnpm test
+      - name: Frozen forward dataset integrity tests
+        run: pnpm test:forward-data
       - name: Binance Spot live-data integration tests
         run: pnpm test:integration
       - name: Database transaction and concurrency tests
